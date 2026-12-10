@@ -19,7 +19,9 @@ from datetime import UTC, datetime
 
 from quantumlane_api import db
 
-# Feeds whose silence means ingestion is broken. `service_alerts` is excluded on
+# Feeds whose silence means ingestion is broken. TTC only: the realtime tables also
+# hold GO rows (agency_id = 'go'), and without the agency filter a healthy GO feed
+# would mask a dead TTC one. GO health is reported on the private GO endpoints. `service_alerts` is excluded on
 # purpose: it is upserted, and can legitimately go an hour or more with no change.
 REQUIRED_FEEDS: dict[str, str] = {
     "ttc.vehicle_positions": "realtime.vehicle_positions",
@@ -70,7 +72,7 @@ def newest_record_at() -> dict[str, datetime | None]:
         # `table` comes from the constant above, never from a request.
         row = db.fetch_one(
             f"SELECT MAX(received_at) AS last_record_at FROM {table} "
-            f"WHERE received_at > NOW() - INTERVAL '{_LOOKBACK}'"
+            f"WHERE received_at > NOW() - INTERVAL '{_LOOKBACK}' AND agency_id = 'ttc'"
         )
         out[feed_key] = row["last_record_at"] if row else None
     return out

@@ -1,0 +1,275 @@
+# GO commute alerts for Home Assistant — a package file.
+#
+# Install: copy to <config>/packages/go_commute.yaml, make sure configuration.yaml has
+#   homeassistant:
+#     packages: !include_dir_named packages
+# then replace the THREE placeholders below and restart Home Assistant:
+#   1. sensor.YOUR_PHONE_next_alarm   -> your Companion app "Next alarm" sensor
+#   2. notify.mobile_app_YOUR_PHONE   -> your Companion app notify service
+#   3. secrets.yaml:  quantumlane_go_auth: "Bearer <QL_PRIVATE_API_TOKEN>"
+# Stations: edit the `stops=` / `from=` / `to=` query params (stop_id like MD, UN, or a
+# name fragment like Meadowvale). See ops/homeassistant/README.md.
+#
+# Data path: Metrolinx GTFS-RT -> QuantumLane (polled every minute) -> this REST sensor
+# (polled every minute). Worst-case latency from Metrolinx publishing to your phone is
+# roughly 2–3 minutes. Nothing connects INTO your home network.
+
+# ---------------------------------------------------------------------------------
+# Helpers: how and when to be alerted. All editable from the UI.
+# ---------------------------------------------------------------------------------
+input_select:
+  go_alert_mode:
+    name: GO alert mode
+    icon: mdi:train
+    options:
+      - Always
+      - Alarm days
+      - Office days
+      - Alarm or office days
+      - "Off"
+    initial: Alarm or office days
+
+input_text:
+  go_office_days:
+    name: GO office days (Mon,Tue,...)
+    initial: Tue,Wed,Thu
+    max: 40
+
+input_number:
+  go_alert_hours_after_alarm:
+    name: GO alerts — hours after alarm
+    min: 1
+    max: 16
+    step: 1
+    initial: 12
+    unit_of_measurement: h
+    icon: mdi:timer-sand
+
+input_datetime:
+  go_alert_start:
+    name: GO alerts — office-day start
+    has_date: false
+    has_time: true
+    initial: "05:30"
+  go_alert_end:
+    name: GO alerts — office-day end
+    has_date: false
+    has_time: true
+    initial: "20:00"
+  # Written by an automation below: the most recent alarm that actually went off.
+  # (The Companion "next alarm" sensor moves on to tomorrow's alarm once today's rings.)
+  go_last_alarm:
+    name: GO — last alarm rang at
+    has_date: true
+    has_time: true
+
+# ---------------------------------------------------------------------------------
+# Data from QuantumLane (token-gated private routes).
+# ---------------------------------------------------------------------------------
+rest:
+  - resource: https://quantumlane.io/api/v1/private/go/disruptions?lines=MI,LW&stops=MD,UN&min_delay_minutes=10
+    headers:
+      Authorization: !secret quantumlane_go_auth
+    scan_interval: 60
+    timeout: 20
+    sensor:
+      - name: GO disruptions
+        unique_id: go_disruptions
+        icon: mdi:train-variant
+        value_template: "{{ value_json.count }}"
+        unit_of_measurement: items
+        json_attributes:
+          - fingerprint
+          - ids
+          - summary
+          - items
+          - feed_ok
+          - feeds
+          - generated_at
+    binary_sensor:
+      - name: GO feed ok
+        unique_id: go_feed_ok
+        device_class: connectivity
+        value_template: "{{ value_json.feed_ok }}"
+
+  # Tomorrow's planned trains (morning, home -> Union). Re-read every 30 min.
+  - resource_template: >-
+      https://quantumlane.io/api/v1/private/go/schedule?line=MI&from=MD&to=UN&after=05:00&before=10:00&date={{ (now() + timedelta(days=1)).strftime('%Y-%m-%d') }}
+    headers:
+      Authorization: !secret quantumlane_go_auth
+    scan_interval: 1800
+    sensor:
+      - name: GO tomorrow first train
+        unique_id: go_tomorrow_first_train
+        icon: mdi:calendar-clock
+        value_template: "{{ value_json.first_local or 'none' }}"
+        json_attributes:
+          - date
+          - weekday
+          - count
+          - trips
+
+  # Same, for the trip home (Union -> home) in the afternoon.
+  - resource_template: >-
+      https://quantumlane.io/api/v1/private/go/schedule?line=MI&from=UN&to=MD&after=15:00&before=20:00&date={{ (now() + timedelta(days=1)).strftime('%Y-%m-%d') }}
+    headers:
+      Authorization: !secret quantumlane_go_auth
+    scan_interval: 1800
+    sensor:
+      - name: GO tomorrow trains home
+        unique_id: go_tomorrow_trains_home
+        icon: mdi:home-clock
+        value_template: "{{ value_json.count }}"
+        json_attributes:
+          - date
+          - trips
+
+# ---------------------------------------------------------------------------------
+# Is now a time I want GO alerts? (one place for the mode logic)
+# ---------------------------------------------------------------------------------
+template:
+  - binary_sensor:
+      - name: GO alert window
+        unique_id: go_alert_window
+        icon: mdi:bell-ring
+        state: >
+          {% set mode = states('input_select.go_alert_mode') %}
+          {% set days = states('input_text.go_office_days') | lower | replace(' ', '') %}
+          {% set office_today = now().strftime('%a') | lower in days.split(',') %}
+          {% set start = today_at(states('input_datetime.go_alert_start')) %}
+          {% set end = today_at(states('input_datetime.go_alert_end')) %}
+          {% set office_window = office_today and start <= now() <= end %}
+          {# Alarm window: 45 min before the next alarm, until N hours after the last one. #}
+          {# Timestamps (epoch s) avoid naive/aware datetime mix-ups; 0 = not set. #}
+          {% set t = now().timestamp() %}
+          {% set next_ts = as_timestamp(states('sensor.YOUR_PHONE_next_alarm'), 0) %}
+          {% set last_ts = state_attr('input_datetime.go_last_alarm', 'timestamp') | float(0) %}
+          {% set hours = states('input_number.go_alert_hours_after_alarm') | float(12) %}
+          {% set before_alarm = next_ts > 0 and next_ts - 45 * 60 <= t <= next_ts %}
+          {% set after_alarm = last_ts > 0 and last_ts <= t <= last_ts + hours * 3600 %}
+          {% set alarm_window = before_alarm or after_alarm %}
+          {% if mode == 'Always' %} true
+          {% elif mode == 'Alarm days' %} {{ alarm_window }}
+          {% elif mode == 'Office days' %} {{ office_window }}
+          {% elif mode == 'Alarm or office days' %} {{ alarm_window or office_window }}
+          {% else %} false
+          {% endif %}
+
+automation:
+  # Remember when an alarm actually rang: the "next alarm" sensor moving past a time
+  # that is now in the past means that alarm just went off (or was dismissed).
+  - id: go_record_alarm
+    alias: GO — remember the alarm that rang
+    mode: queued
+    trigger:
+      - platform: state
+        entity_id: sensor.YOUR_PHONE_next_alarm
+    condition:
+      - "{{ trigger.from_state is not none and as_timestamp(trigger.from_state.state, 0) > 0 }}"
+      - "{{ as_timestamp(trigger.from_state.state, 0) <= now().timestamp() + 120 }}"
+    action:
+      - service: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.go_last_alarm
+        data:
+          timestamp: "{{ as_timestamp(trigger.from_state.state) }}"
+
+  # The main one: push only NEW disruptions (new cancellation, a delay crossing into a
+  # higher band, a new alert) while the alert window is open.
+  - id: go_notify_new_disruptions
+    alias: GO — notify new disruptions
+    mode: queued
+    trigger:
+      - platform: state
+        entity_id: sensor.go_disruptions
+        attribute: fingerprint
+    condition:
+      - condition: state
+        entity_id: binary_sensor.go_alert_window
+        state: "on"
+      # After an HA restart or an API blip the previous state is 'unavailable': skip,
+      # so a reconnect doesn't re-send everything already active.
+      - "{{ trigger.from_state is not none and trigger.from_state.state not in ['unavailable', 'unknown'] }}"
+    variables:
+      old_ids: "{{ trigger.from_state.attributes.ids | default([], true) }}"
+      new_items: >
+        {{ (trigger.to_state.attributes['items'] | default([], true))
+           | rejectattr('id', 'in', old_ids) | list }}
+    action:
+      - condition: template
+        value_template: "{{ new_items | count > 0 }}"
+      - service: notify.mobile_app_YOUR_PHONE
+        data:
+          title: "GO: {{ new_items | count }} new disruption{{ 's' if new_items | count > 1 }}"
+          message: "{{ new_items | map(attribute='text') | join('\n') }}"
+          data:
+            tag: go-disruptions          # replaces the previous GO notification
+            group: go-commute
+            priority: high               # Android: deliver immediately
+            ttl: 0
+            push:
+              interruption-level: time-sensitive   # iOS: breaks through Focus
+
+  # Silence is only good news if the feed is alive. Warn once if it goes stale
+  # during the alert window.
+  - id: go_notify_feed_stale
+    alias: GO — warn when the data feed is stale
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.go_feed_ok
+        to: "off"
+        for: "00:05:00"
+      - platform: state
+        entity_id: sensor.go_disruptions
+        to: unavailable
+        for: "00:05:00"
+    condition:
+      - condition: state
+        entity_id: binary_sensor.go_alert_window
+        state: "on"
+    action:
+      - service: notify.mobile_app_YOUR_PHONE
+        data:
+          title: "GO alerts are blind right now"
+          message: >-
+            QuantumLane hasn't had fresh GO data for 5+ minutes — no news is NOT good
+            news. Check the GO app before you leave.
+          data:
+            tag: go-feed
+
+  # Evening heads-up for a commute day tomorrow: first trains + anything already
+  # announced. "Commute day" = an alarm is set for tomorrow, or tomorrow is an office day.
+  - id: go_evening_briefing
+    alias: GO — evening briefing for tomorrow
+    trigger:
+      - platform: time
+        at: "21:00:00"
+    variables:
+      next_ts: "{{ as_timestamp(states('sensor.YOUR_PHONE_next_alarm'), 0) }}"
+      alarm_tomorrow: >
+        {{ next_ts | float(0) > 0 and (next_ts | timestamp_custom('%Y-%m-%d'))
+           == (now() + timedelta(days=1)).strftime('%Y-%m-%d') }}
+      office_tomorrow: >
+        {{ (now() + timedelta(days=1)).strftime('%a') | lower
+           in (states('input_text.go_office_days') | lower | replace(' ', '')).split(',') }}
+      mode: "{{ states('input_select.go_alert_mode') }}"
+    condition:
+      - >
+        {{ mode == 'Always'
+           or (mode == 'Alarm days' and alarm_tomorrow)
+           or (mode == 'Office days' and office_tomorrow)
+           or (mode == 'Alarm or office days' and (alarm_tomorrow or office_tomorrow)) }}
+    action:
+      - service: notify.mobile_app_YOUR_PHONE
+        data:
+          title: "GO tomorrow ({{ state_attr('sensor.go_tomorrow_first_train', 'weekday') }})"
+          message: >-
+            {% set trips = state_attr('sensor.go_tomorrow_first_train', 'trips') or [] %}
+            {% if trips %}Trains in: {{ trips[:4] | map(attribute='departs_local') | join(', ') }}{% else %}No trains in your morning window.{% endif %}
+            {%- if alarm_tomorrow %} · alarm {{ next_ts | timestamp_custom('%H:%M') }}{% endif %}
+            {% set s = state_attr('sensor.go_disruptions', 'summary') %}
+            {%- if states('sensor.go_disruptions') | int(0) > 0 %}
+            Active now: {{ s }}{% endif %}
+          data:
+            tag: go-briefing
+            group: go-commute

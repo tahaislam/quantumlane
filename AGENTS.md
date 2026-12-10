@@ -114,6 +114,23 @@ different costume.
 - **Partition boundaries are by UTC day.** `ops.ensure_today_partition()` is
   idempotent and safe to call repeatedly; `make up` calls it on every start.
 
+- **Multiple agencies share the realtime and static tables.** `realtime.*.agency_id`
+  and `static_gtfs.*.feed_id` hold the QuantumLane source key (`'ttc'`, `'go'`).
+  Every static key leads with `feed_id`, and each static table is LIST-partitioned
+  on it (migration 0007). A feed reload TRUNCATEs **only its own partitions**
+  (`static_gtfs.<table>_<feed>`). Never TRUNCATE a static parent table, because that wipes
+  every agency. The trips→routes and stop_times→stops FKs were replaced by an orphan
+  check inside the loader's transaction. Keep that check. A new feed needs a
+  migration that creates its partitions, plus an entry in `static_gtfs.KNOWN_FEEDS`.
+- **Public surfaces are TTC-only. GO is private.** Every public `/v1` query, `/readyz`,
+  the website and MCP (which wraps the public API) filter to `'ttc'`. GO data is
+  served only by the token-gated, unlisted `/v1/private/go/*` routes (Home Assistant).
+  Any new public query must filter by agency/feed, or GO rows leak into it.
+  Unfiltered, `/readyz` would also stay green on GO rows while TTC is dead.
+- **GO realtime rides in `ttc_realtime_30s_job`** (when `QL_GO_API_KEY` is set). It does
+  not get its own every-minute schedule, because `max_concurrent_runs: 3` can't absorb
+  another per-minute run.
+
 ## Cold tier / Iceberg (planned — V0.3.x)
 
 When implementing the Postgres → Iceberg archival, the **archive must succeed
@@ -129,6 +146,11 @@ confirmed archive reintroduces data loss. The drop logic itself is already corre
   AWS keys). Never read them into output, never commit them, never echo their
   contents. They are gitignored; keep it that way. `.env.example` is the
   committable template.
+- **`QL_GO_API_KEY` (Metrolinx) travels as a URL query parameter.** Pass it only via
+  `GTFSRTResource.fetch_protobuf(secret_params=...)`, never baked into a URL. That
+  method scrubs it from exceptions, because httpx error text embeds the full URL and
+  would otherwise land in `ops.ingestion_failures` and the Dagster logs. Same care
+  for `QL_PRIVATE_API_TOKEN`.
 - **Never commit secrets** of any kind — keys, tokens, passwords, connection
   strings with embedded credentials.
 - **Migrations are append-only.** Add a new numbered migration; never edit or

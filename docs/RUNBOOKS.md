@@ -15,6 +15,7 @@ Contents:
 - [collation-reindex](#collation-reindex) (P2.16)
 - [deploy](#deploy)
 - [provisioning-pre-flight](#provisioning-pre-flight)
+- [go-transit-enable](#go-transit-enable)
 
 ---
 
@@ -255,3 +256,59 @@ Interpreting the result:
 The `-m 10` (10-second cap) matters: a geo-block often manifests as a silent
 hang rather than a clean rejection, and you want the check to fail fast rather
 than wedge.
+
+---
+
+## go-transit-enable
+
+One-time enablement of GO Transit ingestion (migration 0007 + GO assets) on a box.
+GO data is private: it never appears on the website or public `/v1` endpoints, only
+on the token-gated `/v1/private/go/*` routes (Home Assistant; see
+`ops/homeassistant/README.md`).
+
+### 1. Secrets (in `.env` on the box only — never commit)
+
+```bash
+# Metrolinx Open Data API key (GTFS-RT). Without it GO realtime stays off.
+QL_GO_API_KEY=<key>
+# Bearer token Home Assistant presents to the private routes.
+QL_PRIVATE_API_TOKEN=$(openssl rand -hex 32)
+```
+
+### 2. Pull, migrate, rebuild
+
+```bash
+git pull
+make migrate          # 0007: static_gtfs -> feed_id LIST partitions (seconds; locks static_gtfs.*)
+make build && make up
+```
+
+Migration 0007 converts the TTC static tables in place (no copy). Run it at a quiet
+time: API catalog reads (`/v1/routes`, `/v1/stops/nearby`) block for its duration.
+Realtime ingestion is unaffected.
+
+### 3. First loads and checks
+
+- Dagster UI (:3000) → materialize `go_static_gtfs` once (otherwise it runs at 04:30).
+- `ttc_realtime_30s_job` now includes the three `go_*` realtime assets (only when
+  `QL_GO_API_KEY` is set). Watch one run: a 401/403 means a bad key or wrong URL path.
+  Error text never contains the key (it is passed as a redacted secret param).
+- **The GO endpoint URLs were not verifiable when written.** If the first run 404s,
+  check the Metrolinx Open Data API docs and override `QL_GO_*_URL` in `.env`.
+
+```sql
+-- make psql
+SELECT feed_id, count(*) FROM static_gtfs.routes GROUP BY 1;            -- ttc + go
+SELECT route_id, route_short_name FROM static_gtfs.routes
+ WHERE feed_id = 'go' AND route_short_name IN ('MI', 'LW');             -- line codes resolve
+SELECT agency_id, max(received_at) FROM realtime.trip_updates
+ WHERE received_at > now() - interval '10 min' GROUP BY 1;              -- both arriving
+SELECT DISTINCT ON (feed_key) feed_key, status FROM ops.freshness_snapshot
+ WHERE feed_key LIKE 'go.%' ORDER BY feed_key, snapshot_at DESC;
+```
+
+```bash
+curl -s -H "Authorization: Bearer $QL_PRIVATE_API_TOKEN" \
+  'https://quantumlane.io/api/v1/private/go/disruptions?lines=MI,LW' | jq '.feed_ok, .summary'
+```
+
