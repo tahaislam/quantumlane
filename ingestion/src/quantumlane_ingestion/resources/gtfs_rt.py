@@ -25,6 +25,18 @@ from quantumlane_ingestion.settings import DEFAULT_USER_AGENT
 log = structlog.get_logger(__name__)
 
 
+class FeedFetchError(RuntimeError):
+    """A feed fetch failed. Its message has had every secret value scrubbed out."""
+
+
+def redact(text: str, secrets: list[str]) -> str:
+    """Replace each secret value in `text` with '***'. Empty secrets are ignored."""
+    for value in secrets:
+        if value:
+            text = text.replace(value, "***")
+    return text
+
+
 def _is_transient(exc: BaseException) -> bool:
     """Return True if the exception represents a retryable failure."""
     if isinstance(exc, httpx.TimeoutException | httpx.ConnectError):
@@ -55,10 +67,18 @@ class GTFSRTResource(ConfigurableResource):
             self._client.close()
             self._client = None
 
-    def fetch_protobuf(self, url: str) -> bytes:
+    def fetch_protobuf(self, url: str, secret_params: dict[str, str] | None = None) -> bytes:
         """
         Fetch a GTFS-RT feed and return the raw protobuf bytes.
         Retries on transient errors. Raises on permanent failures.
+
+        secret_params: query parameters that carry credentials (e.g. Metrolinx's
+        `key=`). They are added to the request only — `url` stays secret-free so it
+        is safe to log — and any exception escaping this method is re-raised as a
+        FeedFetchError with the secret values scrubbed out. Without that, httpx's
+        error text (which embeds the full request URL) would carry the key into
+        ops.ingestion_failures and Dagster's event log. `from None` drops the
+        original exception from the traceback chain for the same reason.
         """
         if self._client is None:
             raise RuntimeError("HTTP client not initialized.")
@@ -71,7 +91,7 @@ class GTFSRTResource(ConfigurableResource):
         )
         def _do() -> bytes:
             assert self._client is not None
-            response = self._client.get(url)
+            response = self._client.get(url, params=secret_params)
             response.raise_for_status()
             content_type = response.headers.get("content-type", "")
             # TTC sometimes returns application/octet-stream; both are fine. Reject HTML — usually an error page.
@@ -83,6 +103,13 @@ class GTFSRTResource(ConfigurableResource):
                 )
             return response.content
 
-        body = _do()
+        if not secret_params:
+            body = _do()
+        else:
+            try:
+                body = _do()
+            except Exception as exc:
+                msg = redact(f"{type(exc).__name__}: {exc}", list(secret_params.values()))
+                raise FeedFetchError(f"{msg} (url={url}, credentials redacted)") from None
         log.debug("fetched_feed", url=url, bytes=len(body))
         return body
