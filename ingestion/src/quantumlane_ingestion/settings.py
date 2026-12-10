@@ -11,7 +11,7 @@ Env var conventions:
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from quantumlane_ingestion import __version__
@@ -59,6 +59,34 @@ class Settings(BaseSettings):
         description="TTC static GTFS zip URL.",
     )
 
+    # --- GO Transit (Metrolinx) ---
+    # GTFS-RT needs a registered Metrolinx Open Data API key, sent as a query
+    # parameter. The key is NEVER part of these URLs: assets pass it separately via
+    # GTFSRTResource.fetch_protobuf(secret_params=...), which scrubs it from errors.
+    # UNVERIFIED defaults: written without network access to Metrolinx — confirm
+    # against the Open Data API docs on first deploy and override via env if needed.
+    go_api_key: SecretStr | None = Field(
+        default=None,
+        description="Metrolinx Open Data API key (QL_GO_API_KEY). GO realtime is off without it.",
+    )
+    go_api_key_param: str = Field(default="key", description="Query parameter carrying the key.")
+    go_vehicle_positions_url: str = Field(
+        default="https://api.openmetrolinx.com/OpenDataAPI/api/V1/Gtfs.proto/Feed/VehiclePosition",
+        description="GO VehiclePositions feed URL (protobuf), without the key.",
+    )
+    go_trip_updates_url: str = Field(
+        default="https://api.openmetrolinx.com/OpenDataAPI/api/V1/Gtfs.proto/Feed/TripUpdates",
+        description="GO TripUpdates feed URL (protobuf), without the key.",
+    )
+    go_service_alerts_url: str = Field(
+        default="https://api.openmetrolinx.com/OpenDataAPI/api/V1/Gtfs.proto/Feed/Alerts",
+        description="GO ServiceAlerts feed URL (protobuf), without the key.",
+    )
+    go_static_gtfs_url: str = Field(
+        default="https://assets.metrolinx.com/raw/upload/Documents/Metrolinx/Open%20Data/GO-GTFS.zip",
+        description="GO Transit static GTFS zip URL (public; no key).",
+    )
+
     # --- HTTP ---
     http_timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
     http_user_agent: str = Field(
@@ -96,6 +124,12 @@ class Settings(BaseSettings):
     # --- Operational ---
     environment: str = Field(default="development", pattern="^(development|staging|production)$")
     log_level: str = Field(default="INFO", pattern="^(DEBUG|INFO|WARNING|ERROR)$")
+
+    def go_secret_params(self) -> dict[str, str] | None:
+        """Query params carrying the Metrolinx key, or None when no key is configured."""
+        if self.go_api_key is None or not self.go_api_key.get_secret_value():
+            return None
+        return {self.go_api_key_param: self.go_api_key.get_secret_value()}
 
 
 _settings: Settings | None = None

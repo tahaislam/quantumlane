@@ -31,6 +31,13 @@ FRESHNESS_THRESHOLDS = {
     "ttc.trip_updates": (60, 180, 600),
     # alerts can legitimately go an hour without changes
     "ttc.service_alerts": (600, 1800, 3600),
+    # GO: same 1-minute cadence as TTC for VP/TU.
+    "go.vehicle_positions": (60, 180, 600),
+    "go.trip_updates": (60, 180, 600),
+    # GO alerts are measured by successful polls, not alert rows (see freshness_check),
+    # so they can be held to the 1-minute poll cadence: a silent alerts feed is exactly
+    # the failure a commute alert must not hide.
+    "go.service_alerts": (120, 300, 900),
 }
 
 # Cold-tier export config: which realtime tables get archived, and the timestamp
@@ -87,6 +94,28 @@ def freshness_check(
             "       COUNT(*) FILTER (WHERE last_seen_at > NOW() - INTERVAL '5 minutes'), "
             "       COUNT(*) FILTER (WHERE last_seen_at > NOW() - INTERVAL '1 hour') "
             "FROM realtime.service_alerts WHERE agency_id = 'ttc'"
+        ),
+        "go.vehicle_positions": (
+            "SELECT MAX(received_at), "
+            "       COUNT(*) FILTER (WHERE received_at > NOW() - INTERVAL '5 minutes'), "
+            "       COUNT(*) FILTER (WHERE received_at > NOW() - INTERVAL '1 hour') "
+            "FROM realtime.vehicle_positions WHERE agency_id = 'go'"
+        ),
+        "go.trip_updates": (
+            "SELECT MAX(received_at), "
+            "       COUNT(*) FILTER (WHERE received_at > NOW() - INTERVAL '5 minutes'), "
+            "       COUNT(*) FILTER (WHERE received_at > NOW() - INTERVAL '1 hour') "
+            "FROM realtime.trip_updates WHERE agency_id = 'go'"
+        ),
+        # Liveness = last successful poll (every poll upserts its field signature, even
+        # when the feed holds zero alerts), NOT the newest alert row. "No disruptions"
+        # and "alerts feed dead" must not look the same downstream.
+        "go.service_alerts": (
+            "SELECT (SELECT MAX(last_seen_at) FROM ops.feed_field_signatures "
+            "        WHERE feed_key = 'go.service_alerts'), "
+            "       COUNT(*) FILTER (WHERE last_seen_at > NOW() - INTERVAL '5 minutes'), "
+            "       COUNT(*) FILTER (WHERE last_seen_at > NOW() - INTERVAL '1 hour') "
+            "FROM realtime.service_alerts WHERE agency_id = 'go'"
         ),
     }
 

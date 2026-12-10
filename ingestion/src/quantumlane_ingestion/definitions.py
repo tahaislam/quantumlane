@@ -17,6 +17,7 @@ from dagster import (
     load_assets_from_modules,
 )
 
+from quantumlane_ingestion.assets import go as go_assets
 from quantumlane_ingestion.assets import ops as ops_assets
 from quantumlane_ingestion.assets import ttc as ttc_assets
 from quantumlane_ingestion.resources import GTFSRTResource, PostgresResource, S3Resource
@@ -46,14 +47,33 @@ resources = {
 
 all_assets = [
     *load_assets_from_modules([ttc_assets]),
+    *load_assets_from_modules([go_assets]),
     *load_assets_from_modules([ops_assets]),
 ]
 
 # Jobs grouped by cadence. Each job materializes a specific selection of assets.
+# GO realtime rides in the SAME every-minute run as TTC rather than getting its own
+# schedule. Each Dagster run is a separate process (~200 MB) and dagster.yaml caps
+# max_concurrent_runs at 3; a third every-minute job would keep the queue at the cap
+# (see INCIDENTS.md, Sep 2026 queue pile-up). The assets have no dependencies on each
+# other, so a GO failure doesn't block TTC rows — it only marks the run failed.
+# GO is included only when a Metrolinx key is configured, so a keyless dev box
+# doesn't fail this run every minute. The job keeps its historical name.
+_go_realtime_assets = (
+    ("go_vehicle_positions", "go_trip_updates", "go_service_alerts")
+    if settings.go_secret_params() is not None
+    else ()
+)
+
 ttc_realtime_30s_job = define_asset_job(
     name="ttc_realtime_30s_job",
-    selection=AssetSelection.assets("ttc_vehicle_positions", "ttc_trip_updates"),
-    description="High-frequency TTC realtime feeds (vehicle positions + trip updates).",
+    selection=AssetSelection.assets(
+        "ttc_vehicle_positions", "ttc_trip_updates", *_go_realtime_assets
+    ),
+    description=(
+        "High-frequency realtime feeds: TTC vehicle positions + trip updates, and all "
+        "three GO Transit feeds when QL_GO_API_KEY is set."
+    ),
 )
 
 ttc_alerts_5m_job = define_asset_job(
@@ -81,6 +101,18 @@ parquet_export_daily_job = define_asset_job(
 static_gtfs_daily_job = define_asset_job(
     name="static_gtfs_daily_job",
     selection=AssetSelection.assets("ttc_static_gtfs"),
+)
+
+# Manual/backfill handle for GO realtime alone (no schedule: see ttc_realtime_30s_job).
+go_realtime_1m_job = define_asset_job(
+    name="go_realtime_1m_job",
+    selection=AssetSelection.assets("go_vehicle_positions", "go_trip_updates", "go_service_alerts"),
+    description="GO Transit realtime feeds, for manual runs. Scheduled via ttc_realtime_30s_job.",
+)
+
+go_static_gtfs_daily_job = define_asset_job(
+    name="go_static_gtfs_daily_job",
+    selection=AssetSelection.assets("go_static_gtfs"),
 )
 
 # Schedules. All times in America/Toronto for the daily jobs; cron for sub-minute uses minutes only.
@@ -126,6 +158,15 @@ schedules = [
         execution_timezone="America/Toronto",
         default_status=DefaultScheduleStatus.RUNNING,
     ),
+    # 04:30 Toronto: after TTC's 04:00 load (one big load at a time on the small box),
+    # and well before the evening "tomorrow's trains" read.
+    ScheduleDefinition(
+        name="go_static_gtfs_daily",
+        job=go_static_gtfs_daily_job,
+        cron_schedule="30 4 * * *",
+        execution_timezone="America/Toronto",
+        default_status=DefaultScheduleStatus.RUNNING,
+    ),
 ]
 
 defs = Definitions(
@@ -138,6 +179,8 @@ defs = Definitions(
         partition_maintenance_daily_job,
         parquet_export_daily_job,
         static_gtfs_daily_job,
+        go_realtime_1m_job,
+        go_static_gtfs_daily_job,
     ],
     schedules=schedules,
 )

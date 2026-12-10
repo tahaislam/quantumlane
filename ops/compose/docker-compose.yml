@@ -63,6 +63,13 @@ services:
       QL_TTC_TRIP_UPDATES_URL: ${QL_TTC_TRIP_UPDATES_URL:-https://gtfsrt.ttc.ca/trips/update?format=binary}
       QL_TTC_SERVICE_ALERTS_URL: ${QL_TTC_SERVICE_ALERTS_URL:-https://gtfsrt.ttc.ca/alerts/all?format=binary}
       QL_TTC_STATIC_GTFS_URL: ${QL_TTC_STATIC_GTFS_URL:-https://ckan0.cf.opendata.inter.prod-toronto.ca/dataset/7795b45e-e65a-4465-81fc-c36b9dfff169/resource/cfb6b2b8-6191-41e3-bda1-b175c51148cb/download/TTC%20Routes%20and%20Schedules%20Data.zip}
+      # GO Transit (Metrolinx). The key is a secret: it lives only in .env / secrets.
+      # Empty key = GO realtime is left out of the every-minute run (static still loads).
+      QL_GO_API_KEY: ${QL_GO_API_KEY:-}
+      QL_GO_VEHICLE_POSITIONS_URL: ${QL_GO_VEHICLE_POSITIONS_URL:-https://api.openmetrolinx.com/OpenDataAPI/api/V1/Gtfs.proto/Feed/VehiclePosition}
+      QL_GO_TRIP_UPDATES_URL: ${QL_GO_TRIP_UPDATES_URL:-https://api.openmetrolinx.com/OpenDataAPI/api/V1/Gtfs.proto/Feed/TripUpdates}
+      QL_GO_SERVICE_ALERTS_URL: ${QL_GO_SERVICE_ALERTS_URL:-https://api.openmetrolinx.com/OpenDataAPI/api/V1/Gtfs.proto/Feed/Alerts}
+      QL_GO_STATIC_GTFS_URL: ${QL_GO_STATIC_GTFS_URL:-https://assets.metrolinx.com/raw/upload/Documents/Metrolinx/Open%20Data/GO-GTFS.zip}
       # QL_HTTP_USER_AGENT is deliberately NOT forwarded: the UA is derived from the
       # package version in settings.py (quantumlane-ingestion/<version>), and a stale
       # override in .env would silently send the old string to the TTC WAF.
@@ -138,6 +145,9 @@ services:
       QL_CORS_ORIGINS: ${QL_CORS_ORIGINS:-["http://localhost:8080","https://quantumlane.io"]}
       QL_ENVIRONMENT: ${QL_ENVIRONMENT:-development}
       QL_READYZ_STALE_AFTER_SECONDS: ${QL_READYZ_STALE_AFTER_SECONDS:-300}
+      # Bearer token for the unlisted /v1/private/* routes (Home Assistant). Secret.
+      # Empty = those routes answer 404, as if they did not exist.
+      QL_PRIVATE_API_TOKEN: ${QL_PRIVATE_API_TOKEN:-}
     depends_on:
       postgres:
         condition: service_healthy
