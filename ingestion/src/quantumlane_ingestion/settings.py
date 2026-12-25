@@ -59,6 +59,37 @@ class Settings(BaseSettings):
         description="TTC static GTFS zip URL.",
     )
 
+    # --- MiWay (Mississauga) ---
+    # Open feeds, no key. Listed on https://www.mississauga.ca/miway-transit/developer-download/
+    miway_enabled: bool = Field(
+        default=False,
+        description="Poll, store and archive MiWay (QL_MIWAY_ENABLED).",
+    )
+    miway_hot_days: int = Field(
+        default=1,
+        description=(
+            "Completed UTC days of MiWay kept in Postgres besides today, once archived to "
+            "S3. Each weekday is ~3-5 GB. Clamped to 0-3 where used, not rejected here: a "
+            "bad value would stop the whole code location, TTC included."
+        ),
+    )
+    miway_vehicle_positions_url: str = Field(
+        default="https://www.miapp.ca/gtfs_rt/Vehicle/VehiclePositions.pb",
+        description="MiWay VehiclePositions feed URL.",
+    )
+    miway_trip_updates_url: str = Field(
+        default="https://www.miapp.ca/gtfs_rt/TripUpdate/TripUpdates.pb",
+        description="MiWay TripUpdates feed URL.",
+    )
+    miway_service_alerts_url: str = Field(
+        default="https://www.miapp.ca/gtfs_rt/Alerts/Alerts.pb",
+        description="MiWay ServiceAlerts feed URL.",
+    )
+    miway_static_gtfs_url: str = Field(
+        default="https://www.miapp.ca/GTFS/google_transit.zip",
+        description="MiWay static GTFS zip URL.",
+    )
+
     # --- HTTP ---
     http_timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
     http_user_agent: str = Field(

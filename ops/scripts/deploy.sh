@@ -13,8 +13,9 @@
 # What it does:
 #   1. Rsync the repo to the host (excluding .env, secrets, caches)
 #   2. Copy the production .env from local ./secrets/prod.env to remote
-#   3. Remote: docker compose pull + build + up -d
-#   4. Remote: run any pending migrations
+#   3. Remote: build images, run pending migrations, then up -d. Migrations are written to
+#      work with the running (old) code; new code may need them, so they go first. If one
+#      fails, the old containers keep running.
 #
 # What it deliberately does NOT do:
 #   - Blue/green deployment — at this scale it's overkill; a few seconds of downtime is fine
@@ -56,11 +57,14 @@ rsync -az --delete \
 echo "==> Uploading production .env"
 scp "$PROD_ENV_FILE" "${HOST}:${REMOTE_DIR}/.env"
 
-echo "==> Remote build + up"
-ssh "$HOST" "cd ${REMOTE_DIR} && docker compose -f ops/compose/docker-compose.yml --env-file .env build && docker compose -f ops/compose/docker-compose.yml --env-file .env up -d"
+echo "==> Remote build"
+ssh "$HOST" "cd ${REMOTE_DIR} && make build"
 
 echo "==> Running migrations"
 ssh "$HOST" "cd ${REMOTE_DIR} && make migrate"
+
+echo "==> Remote up"
+ssh "$HOST" "cd ${REMOTE_DIR} && make up"
 
 echo ""
 echo "✓ Deploy complete."

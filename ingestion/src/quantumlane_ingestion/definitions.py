@@ -17,6 +17,7 @@ from dagster import (
     load_assets_from_modules,
 )
 
+from quantumlane_ingestion.assets import miway as miway_assets
 from quantumlane_ingestion.assets import ops as ops_assets
 from quantumlane_ingestion.assets import ttc as ttc_assets
 from quantumlane_ingestion.resources import GTFSRTResource, PostgresResource, S3Resource
@@ -46,14 +47,24 @@ resources = {
 
 all_assets = [
     *load_assets_from_modules([ttc_assets]),
+    *load_assets_from_modules([miway_assets]),
     *load_assets_from_modules([ops_assets]),
 ]
 
 # Jobs grouped by cadence. Each job materializes a specific selection of assets.
+# MiWay realtime rides in this run instead of getting its own every-minute schedule:
+# each run is a separate process and dagster.yaml caps max_concurrent_runs at 3 (see
+# INCIDENTS.md, queue pile-up). It has no dependency on the TTC assets, so a MiWay
+# failure marks the run failed but never blocks TTC rows. The job keeps its name.
+_miway_realtime = ("miway_realtime",) if settings.miway_enabled else ()
+
 ttc_realtime_30s_job = define_asset_job(
     name="ttc_realtime_30s_job",
-    selection=AssetSelection.assets("ttc_vehicle_positions", "ttc_trip_updates"),
-    description="High-frequency TTC realtime feeds (vehicle positions + trip updates).",
+    selection=AssetSelection.assets("ttc_vehicle_positions", "ttc_trip_updates", *_miway_realtime),
+    description=(
+        "Every-minute realtime feeds: TTC vehicle positions + trip updates, plus MiWay "
+        "when QL_MIWAY_ENABLED is true."
+    ),
 )
 
 ttc_alerts_5m_job = define_asset_job(
@@ -81,6 +92,16 @@ parquet_export_daily_job = define_asset_job(
 static_gtfs_daily_job = define_asset_job(
     name="static_gtfs_daily_job",
     selection=AssetSelection.assets("ttc_static_gtfs"),
+)
+
+miway_static_gtfs_daily_job = define_asset_job(
+    name="miway_static_gtfs_daily_job",
+    selection=AssetSelection.assets("miway_static_gtfs"),
+)
+
+miway_parquet_export_daily_job = define_asset_job(
+    name="miway_parquet_export_daily_job",
+    selection=AssetSelection.assets("miway_parquet_export"),
 )
 
 # Schedules. All times in America/Toronto for the daily jobs; cron for sub-minute uses minutes only.
@@ -127,6 +148,27 @@ schedules = [
         default_status=DefaultScheduleStatus.RUNNING,
     ),
 ]
+if settings.miway_enabled:
+    # 04:30 Toronto: after TTC's 04:00 load, so the small box does one big load at a time.
+    schedules.append(
+        ScheduleDefinition(
+            name="miway_static_gtfs_daily",
+            job=miway_static_gtfs_daily_job,
+            cron_schedule="30 4 * * *",
+            execution_timezone="America/Toronto",
+            default_status=DefaultScheduleStatus.RUNNING,
+        )
+    )
+    # 04:00 UTC: an hour after TTC's export (~9 min), two or more before
+    # daily_partition_maintenance (02:00 Toronto) trims the archived day.
+    schedules.append(
+        build_schedule_from_partitioned_job(
+            miway_parquet_export_daily_job,
+            hour_of_day=4,
+            minute_of_hour=0,
+            default_status=DefaultScheduleStatus.RUNNING,
+        )
+    )
 
 defs = Definitions(
     assets=all_assets,
@@ -138,6 +180,8 @@ defs = Definitions(
         partition_maintenance_daily_job,
         parquet_export_daily_job,
         static_gtfs_daily_job,
+        miway_static_gtfs_daily_job,
+        miway_parquet_export_daily_job,
     ],
     schedules=schedules,
 )

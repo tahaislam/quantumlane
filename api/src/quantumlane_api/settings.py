@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,6 +26,13 @@ class Settings(BaseSettings):
         description=(
             "/readyz returns 503 when the newest realtime row on any required feed is older "
             "than this. Must exceed the ingestion cadence (1 min) with margin for a slow poll."
+        ),
+    )
+    private_api_token: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Bearer token for the unlisted /v1/private/* routes (QL_PRIVATE_API_TOKEN). "
+            "Unset or empty = those routes answer 404."
         ),
     )
     environment: str = Field(default="development")

@@ -15,6 +15,7 @@ Contents:
 - [collation-reindex](#collation-reindex) (P2.16)
 - [deploy](#deploy)
 - [provisioning-pre-flight](#provisioning-pre-flight)
+- [miway-enable](#miway-enable)
 
 ---
 
@@ -180,7 +181,9 @@ silently leaves the old version running:
   ```bash
   make build && make up
   ```
-  A plain `restart` reuses the OLD image and is not enough.
+  A plain `restart` reuses the OLD image and is not enough. If the pull brought a new
+  file in `db/migrations/`, run `make migrate` **before** `make up` (step 3): new code may
+  need the new schema, and TTC ingestion is down until it has it.
 
 - **Compose definition** (`ports:`, `environment:`, `volumes:` in
   `docker-compose.yml`) — apply by recreating changed services:
@@ -202,7 +205,7 @@ silently leaves the old version running:
 
 ### 3. Migrations
 
-If the change added a migration:
+If the change added a migration, between `make build` and `make up`:
 
 ```bash
 make migrate          # apply
@@ -255,3 +258,86 @@ Interpreting the result:
 The `-m 10` (10-second cap) matters: a geo-block often manifests as a silent
 hang rather than a clean rejection, and you want the check to fail fast rather
 than wedge.
+
+---
+
+## miway-enable
+
+One-time enablement of MiWay on a box. It stays off until `QL_MIWAY_ENABLED=true`. The
+migrations and shared code apply to TTC either way.
+
+### 1. Check disk, then set `.env` (on the box only)
+
+```bash
+df -h /
+```
+
+Allow about **17 GB** free. A weekday is ~3-5 GB, and trimming runs around 02:00 Toronto
+time, so just before it there are two completed days plus the start of a third (~12 GB). In
+the first week it is more, because the day you migrate on can't be split by agency and stays
+for the full 3 days. Without S3 nothing is trimmed early: allow about 20 GB, permanently.
+
+```bash
+QL_MIWAY_ENABLED=true
+QL_MIWAY_HOT_DAYS=1                  # 0-3 completed days besides today
+QL_PRIVATE_API_TOKEN=<output of: openssl rand -hex 32>
+```
+
+### 2. Migrate first, then rebuild
+
+**Not between 03:00 and 04:30 UTC** (22:00-00:30 Toronto, depending on DST): the nightly
+exports are running, and the migrations need the tables they read.
+
+The new ingestion code, TTC's included, needs 0008 and 0009. In the other order TTC
+ingestion fails until the migrations run.
+
+```bash
+git pull
+make migrate          # 0007-0009; seconds, briefly locks static_gtfs.* and realtime.*
+make build && make up
+```
+
+If 0008 or 0009 stops with `lock timeout`, a long query held the table: just run `make migrate` again.
+
+### 3. First load and checks
+
+In the Dagster UI (:3000), materialize `miway_static_gtfs` once. After that it runs daily at
+04:30 Toronto time. Until it has loaded, the private routes answer 400 "not in the loaded
+MiWay schedule".
+
+```sql
+-- make psql
+SELECT feed_id, count(*) FROM static_gtfs.routes GROUP BY 1;               -- ttc and miway
+SELECT feed_key, now() - max(last_seen_at) AS age FROM ops.feed_field_signatures
+ WHERE feed_key LIKE 'miway.%' GROUP BY 1;                                 -- under ~2 minutes
+SELECT feed_key, error_message FROM ops.ingestion_failures
+ WHERE feed_key LIKE 'miway.%' ORDER BY occurred_at DESC LIMIT 5;          -- ideally empty
+```
+
+```bash
+curl -s -H "Authorization: Bearer <token>" \
+  'https://quantumlane.io/api/v1/private/miway/status?routes=<route>&stops=<stop>' | jq
+```
+
+The next day, after 02:00 Toronto time, check that the archive ran and that trimming works:
+
+```sql
+SELECT table_name, agency_id, day, row_count, pg_size_pretty(byte_size), verified_at
+  FROM ops.cold_exports ORDER BY day DESC, agency_id LIMIT 10;
+SELECT relname, pg_size_pretty(pg_total_relation_size(oid)) FROM pg_class
+ WHERE relname ~ '_p[0-9]{8}_miway$' AND relkind = 'r' ORDER BY 1;       -- old days disappear
+```
+
+`daily_partition_maintenance` lists what it dropped and what it held back, and why. A day
+held for "no record" means its export failed. The next night's `miway_parquet_export` retries
+it; to do it sooner, materialize that day's partition from the UI.
+
+If `daily_partition_maintenance` itself is red with "dropped at the 3-day cap without an
+archive", that data is gone from both tiers. Record it in `DATA_GAPS.md` and fix the export.
+
+Run `df -h /` again. Then set up Home Assistant: `ops/homeassistant/README.md`.
+
+### Turning it off
+
+Set `QL_MIWAY_ENABLED=false` and run `make up`. This also stops the export schedule, so
+archive the last day by hand first if you want it. Hot rows age out within 3 days.

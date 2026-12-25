@@ -63,6 +63,13 @@ services:
       QL_TTC_TRIP_UPDATES_URL: ${QL_TTC_TRIP_UPDATES_URL:-https://gtfsrt.ttc.ca/trips/update?format=binary}
       QL_TTC_SERVICE_ALERTS_URL: ${QL_TTC_SERVICE_ALERTS_URL:-https://gtfsrt.ttc.ca/alerts/all?format=binary}
       QL_TTC_STATIC_GTFS_URL: ${QL_TTC_STATIC_GTFS_URL:-https://ckan0.cf.opendata.inter.prod-toronto.ca/dataset/7795b45e-e65a-4465-81fc-c36b9dfff169/resource/cfb6b2b8-6191-41e3-bda1-b175c51148cb/download/TTC%20Routes%20and%20Schedules%20Data.zip}
+      # MiWay (see .env.example). Off by default.
+      QL_MIWAY_ENABLED: ${QL_MIWAY_ENABLED:-false}
+      QL_MIWAY_HOT_DAYS: ${QL_MIWAY_HOT_DAYS:-1}
+      QL_MIWAY_VEHICLE_POSITIONS_URL: ${QL_MIWAY_VEHICLE_POSITIONS_URL:-https://www.miapp.ca/gtfs_rt/Vehicle/VehiclePositions.pb}
+      QL_MIWAY_TRIP_UPDATES_URL: ${QL_MIWAY_TRIP_UPDATES_URL:-https://www.miapp.ca/gtfs_rt/TripUpdate/TripUpdates.pb}
+      QL_MIWAY_SERVICE_ALERTS_URL: ${QL_MIWAY_SERVICE_ALERTS_URL:-https://www.miapp.ca/gtfs_rt/Alerts/Alerts.pb}
+      QL_MIWAY_STATIC_GTFS_URL: ${QL_MIWAY_STATIC_GTFS_URL:-https://www.miapp.ca/GTFS/google_transit.zip}
       # QL_HTTP_USER_AGENT is deliberately NOT forwarded: the UA is derived from the
       # package version in settings.py (quantumlane-ingestion/<version>), and a stale
       # override in .env would silently send the old string to the TTC WAF.
@@ -138,6 +145,8 @@ services:
       QL_CORS_ORIGINS: ${QL_CORS_ORIGINS:-["http://localhost:8080","https://quantumlane.io"]}
       QL_ENVIRONMENT: ${QL_ENVIRONMENT:-development}
       QL_READYZ_STALE_AFTER_SECONDS: ${QL_READYZ_STALE_AFTER_SECONDS:-300}
+      # Bearer token for the unlisted /v1/private/* routes. Empty = they answer 404.
+      QL_PRIVATE_API_TOKEN: ${QL_PRIVATE_API_TOKEN:-}
     depends_on:
       postgres:
         condition: service_healthy

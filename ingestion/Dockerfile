@@ -34,7 +34,7 @@ RUN pip install --prefix=/install \
     # 2.1 routes postgresql:// to psycopg3; dagster-postgres only speaks psycopg2
     "httpx>=0.27.0" \
     "tenacity>=9.0.0" \
-    "gtfs-realtime-bindings>=1.0.0" \
+    "gtfs-realtime-bindings>=3.0.0" \
     "protobuf>=5.28.0" \
     "pandas>=2.2.0" \
     "pyarrow>=17.0.0" \
