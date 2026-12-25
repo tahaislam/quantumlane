@@ -348,7 +348,7 @@ dimension). Keys are **natural keys, not surrogates** — defensible because Typ
 authoritative source means nothing needs version-tracking.
 
 - **Every static key leads with `feed_id`** (migration 0007): the QuantumLane source key, equal to
-  `realtime.*.agency_id` (`'ttc'`, `'go'`). Natural GTFS ids are only unique within a feed. Join
+  `realtime.*.agency_id` (`'ttc'`, `'miway'`). Natural GTFS ids are only unique within a feed. Join
   realtime to static on `(agency_id = feed_id, <id>)`. The tables are LIST-partitioned on
   `feed_id`; the cross-table FKs were moved into a per-feed orphan check in the loader.
 - **`static_gtfs.stops`** — one row per stop; `(feed_id, stop_id)` is the key.

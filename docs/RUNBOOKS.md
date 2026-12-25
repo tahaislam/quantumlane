@@ -15,6 +15,7 @@ Contents:
 - [collation-reindex](#collation-reindex) (P2.16)
 - [deploy](#deploy)
 - [provisioning-pre-flight](#provisioning-pre-flight)
+- [miway-enable](#miway-enable)
 
 ---
 
@@ -255,3 +256,59 @@ Interpreting the result:
 The `-m 10` (10-second cap) matters: a geo-block often manifests as a silent
 hang rather than a clean rejection, and you want the check to fail fast rather
 than wedge.
+
+---
+
+## miway-enable
+
+One-time enablement of MiWay on a box. It stays off until `QL_MIWAY_ROUTES` is set, so
+deploying the code alone changes nothing for TTC except the two migrations.
+
+### 1. Check disk, then set `.env` (on the box only)
+
+```bash
+df -h /
+```
+
+```bash
+QL_MIWAY_ROUTES=1,2                  # your routes; NOT `all` unless you have ~20 GB spare
+QL_PRIVATE_API_TOKEN=<output of: openssl rand -hex 32>
+```
+
+### 2. Migrate first, then rebuild
+
+The new ingestion code writes a column that migration 0008 adds, so the order matters.
+
+```bash
+git pull
+make migrate          # 0007 + 0008; seconds, briefly locks static_gtfs.* and trip_updates
+make build && make up
+```
+
+If 0008 stops with `lock timeout`, a long query held the table: just run `make migrate` again.
+
+### 3. First load and checks
+
+In the Dagster UI (:3000), materialize `miway_static_gtfs` once. After that it runs daily at
+04:30 Toronto time. Until it has loaded, the private routes answer 400 "not in the loaded
+MiWay schedule".
+
+```sql
+-- make psql
+SELECT feed_id, count(*) FROM static_gtfs.routes GROUP BY 1;               -- ttc and miway
+SELECT feed_key, now() - max(last_seen_at) AS age FROM ops.feed_field_signatures
+ WHERE feed_key LIKE 'miway.%' GROUP BY 1;                                 -- under ~2 minutes
+SELECT feed_key, error_message FROM ops.ingestion_failures
+ WHERE feed_key LIKE 'miway.%' ORDER BY occurred_at DESC LIMIT 5;          -- ideally empty
+```
+
+```bash
+curl -s -H "Authorization: Bearer <token>" \
+  'https://quantumlane.io/api/v1/private/miway/status?routes=<route>&stops=<stop>' | jq
+```
+
+Run `df -h /` again the next day. Then set up Home Assistant: `ops/homeassistant/README.md`.
+
+### Turning it off
+
+Empty `QL_MIWAY_ROUTES` and run `make up`. Hot rows age out with the normal 3-day retention.
