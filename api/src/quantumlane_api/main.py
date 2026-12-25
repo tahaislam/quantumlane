@@ -21,7 +21,7 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
-from quantumlane_api import db
+from quantumlane_api import db, private
 from quantumlane_api import freshness as freshness_repo
 from quantumlane_api.schemas import (
     Agency,
@@ -64,6 +64,8 @@ app = FastAPI(
     root_path="/api",
 )
 app.state.limiter = limiter
+# Unlisted, token-gated personal routes (see private.py). Not in the OpenAPI schema.
+app.include_router(private.router)
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 app.add_middleware(
@@ -137,7 +139,8 @@ def readyz() -> JSONResponse:
 def list_agencies(request: Request) -> Envelope[list[Agency]]:
     """List ingested agencies. v0.1: TTC only."""
     rows = db.fetch_all(
-        "SELECT agency_id, agency_name AS name, agency_timezone AS timezone FROM static_gtfs.agency"
+        "SELECT agency_id, agency_name AS name, agency_timezone AS timezone FROM static_gtfs.agency "
+        "WHERE feed_id = 'ttc'"
     )
     # If static GTFS hasn't loaded yet, still return TTC as a known agency.
     if not rows:
@@ -166,6 +169,7 @@ def freshness(request: Request) -> Envelope[list[FeedFreshness]]:
             feed_key, last_record_at, last_record_source,
             record_count_5min, record_count_1h, lag_seconds, status
         FROM ops.freshness_snapshot
+        WHERE starts_with(feed_key, 'ttc.')
         ORDER BY feed_key, snapshot_at DESC
         """
     )
@@ -192,7 +196,7 @@ def vehicle_positions_latest(
     if limit < 1 or limit > 5000:
         raise HTTPException(status_code=400, detail="limit must be 1..5000")
 
-    where = "received_at > NOW() - INTERVAL '5 minutes'"
+    where = "received_at > NOW() - INTERVAL '5 minutes' AND agency_id = 'ttc'"
     params: tuple = ()
     if route_id:
         where += " AND route_id = %s"
@@ -219,7 +223,7 @@ def list_routes(request: Request) -> Envelope[list[Route]]:
     """List TTC routes from the static GTFS snapshot."""
     rows = db.fetch_all(
         "SELECT route_id, route_short_name, route_long_name, route_type "
-        "FROM static_gtfs.routes ORDER BY route_short_name"
+        "FROM static_gtfs.routes WHERE feed_id = 'ttc' ORDER BY route_short_name"
     )
     return Envelope(data=[Route(**r) for r in rows], meta=_meta())
 
@@ -256,7 +260,7 @@ def stops_nearby(
                 ST_SetSRID(ST_MakePoint(%(lon)s, %(lat)s), 4326)::geography
             ) AS distance_m
         FROM static_gtfs.stops
-        WHERE location IS NOT NULL
+        WHERE feed_id = 'ttc' AND location IS NOT NULL
         ORDER BY location <-> ST_SetSRID(ST_MakePoint(%(lon)s, %(lat)s), 4326)::geography
         LIMIT %(limit)s
     """
@@ -285,14 +289,14 @@ def daily_stats(request: Request) -> Envelope[list[DailyStat]]:
                'ttc.vehicle_positions' AS feed_key,
                COUNT(*) AS record_count
         FROM realtime.vehicle_positions
-        WHERE received_at >= NOW() - INTERVAL '14 days'
+        WHERE received_at >= NOW() - INTERVAL '14 days' AND agency_id = 'ttc'
         GROUP BY received_at::date
         UNION ALL
         SELECT to_char(received_at::date, 'YYYY-MM-DD') AS day,
                'ttc.trip_updates' AS feed_key,
                COUNT(*) AS record_count
         FROM realtime.trip_updates
-        WHERE received_at >= NOW() - INTERVAL '14 days'
+        WHERE received_at >= NOW() - INTERVAL '14 days' AND agency_id = 'ttc'
         GROUP BY received_at::date
         ORDER BY day DESC, feed_key
         """
@@ -310,6 +314,7 @@ def recent_runs(request: Request, limit: int = 50) -> Envelope[list[IngestionRun
         """
         SELECT run_id, asset_key, started_at, completed_at, status, records_written
         FROM ops.ingestion_runs
+        WHERE asset_key NOT LIKE 'miway%%'
         ORDER BY started_at DESC
         LIMIT %s
         """,
