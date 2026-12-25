@@ -21,6 +21,8 @@ from quantumlane_api import db
 
 # Feeds whose silence means ingestion is broken. `service_alerts` is excluded on
 # purpose: it is upserted, and can legitimately go an hour or more with no change.
+# TTC only: the realtime tables hold other agencies' rows too, and without the agency
+# filter a healthy MiWay feed would mask a dead TTC one.
 REQUIRED_FEEDS: dict[str, str] = {
     "ttc.vehicle_positions": "realtime.vehicle_positions",
     "ttc.trip_updates": "realtime.trip_updates",
@@ -70,7 +72,7 @@ def newest_record_at() -> dict[str, datetime | None]:
         # `table` comes from the constant above, never from a request.
         row = db.fetch_one(
             f"SELECT MAX(received_at) AS last_record_at FROM {table} "
-            f"WHERE received_at > NOW() - INTERVAL '{_LOOKBACK}'"
+            f"WHERE received_at > NOW() - INTERVAL '{_LOOKBACK}' AND agency_id = 'ttc'"
         )
         out[feed_key] = row["last_record_at"] if row else None
     return out
