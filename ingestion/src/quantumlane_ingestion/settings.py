@@ -61,11 +61,17 @@ class Settings(BaseSettings):
 
     # --- MiWay (Mississauga) ---
     # Open feeds, no key. Listed on https://www.mississauga.ca/miway-transit/developer-download/
-    miway_routes: str = Field(
-        default="",
+    miway_enabled: bool = Field(
+        default=False,
+        description="Poll, store and archive MiWay (QL_MIWAY_ENABLED).",
+    )
+    miway_hot_days: int = Field(
+        default=1,
+        ge=0,
+        le=3,
         description=(
-            "Turns MiWay on. Comma-separated route ids whose trip updates are stored, e.g. "
-            "'1,2'; 'all' stores every route (~3-5 GB/day). Empty = MiWay is not polled."
+            "Completed UTC days of MiWay kept in Postgres besides today, once archived to "
+            "S3. Each weekday is ~3-5 GB. TTC keeps 3."
         ),
     )
     miway_vehicle_positions_url: str = Field(
@@ -122,16 +128,6 @@ class Settings(BaseSettings):
     # --- Operational ---
     environment: str = Field(default="development", pattern="^(development|staging|production)$")
     log_level: str = Field(default="INFO", pattern="^(DEBUG|INFO|WARNING|ERROR)$")
-
-    @property
-    def miway_enabled(self) -> bool:
-        return bool(self.miway_route_ids is None or self.miway_route_ids)
-
-    @property
-    def miway_route_ids(self) -> frozenset[str] | None:
-        """Routes whose trip updates are stored; None = all of them."""
-        ids = frozenset(r.strip().upper() for r in self.miway_routes.split(",") if r.strip())
-        return None if "ALL" in ids else ids
 
 
 _settings: Settings | None = None

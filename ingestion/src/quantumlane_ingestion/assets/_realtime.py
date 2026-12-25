@@ -192,14 +192,9 @@ def run_trip_updates(
     secret_params: dict[str, str] | None = None,
     fetch_options: dict[str, Any] | None = None,
     max_feed_age_s: int | None = None,
-    route_ids: frozenset[str] | None = None,
-    keep_stopless_cancellations: bool = False,
+    parse_options: dict[str, Any] | None = None,
 ) -> None:
-    """
-    route_ids: store only these routes' rows (None = all). Trip updates are by far the
-    largest table, so a feed that is only needed for a few routes should say so. A poll
-    with entities but none on those routes is still a successful poll.
-    """
+    """parse_options: passed to trip_update_rows, for behaviour TTC does not opt into."""
     feed_key = f"{agency_id}.trip_updates"
     payload: bytes | None = None
     try:
@@ -209,23 +204,17 @@ def run_trip_updates(
             return
         received_at = datetime.now(UTC)
         rows = trip_update_rows(
-            feed,
-            agency_id=agency_id,
-            received_at=received_at,
-            keep_stopless_cancellations=keep_stopless_cancellations,
+            feed, agency_id=agency_id, received_at=received_at, **(parse_options or {})
         )
-        if route_ids is not None:
-            rows = [r for r in rows if r["route_id"] in route_ids]
 
-        if not rows and (route_ids is None or not feed.entity):
+        if not rows:
             context.log.warning("Feed parsed successfully but contained zero trip updates.")
             context.add_output_metadata({"rows_inserted": 0, "feed_entities": len(feed.entity)})
             return
 
-        if rows:
-            with postgres.connection() as conn:
-                _bulk_insert_trip_updates(conn, rows)
-                conn.commit()
+        with postgres.connection() as conn:
+            _bulk_insert_trip_updates(conn, rows)
+            conn.commit()
 
         sig_hash, sig_fields = field_signature(feed)
         record_field_signature(postgres, feed_key, sig_hash, sig_fields)

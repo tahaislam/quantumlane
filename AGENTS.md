@@ -93,7 +93,7 @@ different costume.
 
 ## Data model invariants — do not violate these
 
-- **Hot retention is 3 days.** `daily_partition_maintenance` (in
+- **Hot retention is 3 days at most** (some agencies less, see below). `daily_partition_maintenance` (in
   `ingestion/src/quantumlane_ingestion/assets/ops.py`) drops `realtime.*`
   partitions older than 3 days. The production box (80 GB) cannot hold more at
   observed ingest rates (~10 GB/day). Do not raise this without a plan for where
@@ -127,8 +127,17 @@ different costume.
   and MCP filter to `'ttc'`. MiWay is served only by the token-gated, unlisted
   `/v1/private/miway/*` routes. Don't publish it before the City's open data terms have
   been read. An unfiltered `/readyz` would stay green on MiWay rows while TTC is dead.
-- **`QL_MIWAY_ROUTES` bounds disk use.** Trip updates are kept only for the listed routes;
-  all of them would add ~3-5 GB per weekday to a disk that has filled twice.
+- **Each realtime day is sub-partitioned by agency** (migration 0009):
+  `trip_updates_p20260531` → `…_ttc`, `…_miway`, `…_other` (DEFAULT). Its shape is defined
+  only in `ops.ensure_realtime_day()`; never write `CREATE TABLE … PARTITION OF realtime.*`
+  elsewhere. Never DELETE to shorten retention: it frees no disk in a past day. Days created
+  before 0009 have no slices and leave through the 3-day cap.
+- **MiWay's hot retention is shorter** (`QL_MIWAY_HOT_DAYS`, default 1 completed day). An
+  agency slice may be dropped before the 3-day cap **only** when `ops.cold_exports` holds a
+  row with exactly its row count; that row is written only after the upload was read back.
+  Don't weaken this check. The 3-day cap still applies to everything, archived or not.
+- **S3 layout:** TTC keeps `<table>/dt=…`; every other agency is under `<agency>/<table>/dt=…`.
+  Don't merge them: ids overlap, and existing TTC readers don't filter by agency.
 - **MiWay shares TTC's every-minute run** (`ttc_realtime_30s_job`), as one asset with one
   quick attempt per feed. Don't give it its own per-minute schedule or retries:
   `max_concurrent_runs: 3` can't absorb them and TTC would starve.

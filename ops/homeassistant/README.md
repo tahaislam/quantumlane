@@ -27,8 +27,7 @@ people.
    miway_tomorrow_url: "https://quantumlane.io/api/v1/private/miway/schedule?routes=<route>&stops=<stop>&after=07:00&before=09:00"
    ```
 
-   Several routes or stops: `routes=1,2&stops=0001,0002`. Every route must also be listed in
-   `QL_MIWAY_ROUTES`, or its buses will all show as "not in live tracking".
+   Several routes or stops: `routes=1,2&stops=0001,0002`.
 4. Copy `miway_rides.yaml` to `<config>/packages/`, and enable packages in
    `configuration.yaml`:
 
