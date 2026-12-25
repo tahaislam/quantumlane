@@ -114,6 +114,28 @@ different costume.
 - **Partition boundaries are by UTC day.** `ops.ensure_today_partition()` is
   idempotent and safe to call repeatedly; `make up` calls it on every start.
 
+- **Agencies share the realtime and static tables.** `realtime.*.agency_id` and
+  `static_gtfs.*.feed_id` hold the same QuantumLane source key (`'ttc'`, `'miway'`; empty
+  `'go'` partitions also exist). Ids overlap between agencies: MiWay and TTC both have a
+  route `1`. **Every query must filter on it.**
+- **Static tables are LIST-partitioned by feed** (migrations 0007, 0008). A reload
+  TRUNCATEs only its own `static_gtfs.<table>_<feed>` partitions; never TRUNCATE a parent,
+  that wipes every agency. The old cross-table FKs are an orphan check inside the loader's
+  transaction: keep it. A new feed needs a migration for its partitions plus an entry in
+  `static_gtfs.KNOWN_FEEDS`.
+- **Public surfaces are TTC-only; MiWay is private.** Public `/v1`, `/readyz`, the website
+  and MCP filter to `'ttc'`. MiWay is served only by the token-gated, unlisted
+  `/v1/private/miway/*` routes. Don't publish it before the City's open data terms have
+  been read. An unfiltered `/readyz` would stay green on MiWay rows while TTC is dead.
+- **`QL_MIWAY_ROUTES` bounds disk use.** Trip updates are kept only for the listed routes;
+  all of them would add ~3-5 GB per weekday to a disk that has filled twice.
+- **MiWay shares TTC's every-minute run** (`ttc_realtime_30s_job`), as one asset with one
+  quick attempt per feed. Don't give it its own per-minute schedule or retries:
+  `max_concurrent_runs: 3` can't absorb them and TTC would starve.
+- **Poll liveness = `ops.feed_field_signatures.last_seen_at`.** For MiWay it advances only
+  on a successful poll of a feed that isn't frozen. Don't derive liveness from row age:
+  "no rows for this route" is normal at night.
+
 ## Cold tier / Iceberg (planned — V0.3.x)
 
 When implementing the Postgres → Iceberg archival, the **archive must succeed
@@ -129,6 +151,9 @@ confirmed archive reintroduces data loss. The drop logic itself is already corre
   AWS keys). Never read them into output, never commit them, never echo their
   contents. They are gitignored; keep it that way. `.env.example` is the
   committable template.
+- **Never commit anyone's routes, stops or travel times** (docs, tests, examples, commit
+  messages). The repo is public, and together they say where a person is and when. They
+  live in `.env` and in Home Assistant's `secrets.yaml`.
 - **Never commit secrets** of any kind — keys, tokens, passwords, connection
   strings with embedded credentials.
 - **Migrations are append-only.** Add a new numbered migration; never edit or
