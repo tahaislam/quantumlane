@@ -261,8 +261,8 @@ than wedge.
 
 ## miway-enable
 
-One-time enablement of MiWay on a box. It stays off until `QL_MIWAY_ROUTES` is set, so
-deploying the code alone changes nothing for TTC except the two migrations.
+One-time enablement of MiWay on a box. It stays off until `QL_MIWAY_ENABLED=true`. The
+migrations and shared code apply to TTC either way.
 
 ### 1. Check disk, then set `.env` (on the box only)
 
@@ -270,22 +270,30 @@ deploying the code alone changes nothing for TTC except the two migrations.
 df -h /
 ```
 
+With S3 configured, allow about 10 GB: today plus one completed day at ~3-5 GB each.
+Without S3 nothing is trimmed early, so allow about 20 GB.
+
+Trimming starts with the first day created after the migration. The day you migrate on, and
+any day not yet archived, stays for the normal 3 days.
+
 ```bash
-QL_MIWAY_ROUTES=1,2                  # your routes; NOT `all` unless you have ~20 GB spare
+QL_MIWAY_ENABLED=true
+QL_MIWAY_HOT_DAYS=1                  # 0-3 completed days besides today
 QL_PRIVATE_API_TOKEN=<output of: openssl rand -hex 32>
 ```
 
 ### 2. Migrate first, then rebuild
 
-The new ingestion code writes a column that migration 0008 adds, so the order matters.
+The new ingestion code, TTC's included, needs 0008 and 0009. In the other order TTC
+ingestion fails until the migrations run.
 
 ```bash
 git pull
-make migrate          # 0007 + 0008; seconds, briefly locks static_gtfs.* and trip_updates
+make migrate          # 0007-0009; seconds, briefly locks static_gtfs.* and realtime.*
 make build && make up
 ```
 
-If 0008 stops with `lock timeout`, a long query held the table: just run `make migrate` again.
+If 0008 or 0009 stops with `lock timeout`, a long query held the table: just run `make migrate` again.
 
 ### 3. First load and checks
 
@@ -307,8 +315,22 @@ curl -s -H "Authorization: Bearer <token>" \
   'https://quantumlane.io/api/v1/private/miway/status?routes=<route>&stops=<stop>' | jq
 ```
 
-Run `df -h /` again the next day. Then set up Home Assistant: `ops/homeassistant/README.md`.
+The next day, after 02:00 Toronto time, check that the archive ran and that trimming works:
+
+```sql
+SELECT table_name, agency_id, day, row_count, pg_size_pretty(byte_size), verified_at
+  FROM ops.cold_exports ORDER BY day DESC, agency_id LIMIT 10;
+SELECT relname, pg_size_pretty(pg_total_relation_size(oid)) FROM pg_class
+ WHERE relname ~ '_p[0-9]{8}_miway$' AND relkind = 'r' ORDER BY 1;       -- old days disappear
+```
+
+`daily_partition_maintenance` lists what it dropped and what it held back, and why. A day
+held for "no record" means its export failed: fix the cause, then materialize that day's
+`miway_parquet_export` partition from the UI before the 3-day cap takes it.
+
+Run `df -h /` again. Then set up Home Assistant: `ops/homeassistant/README.md`.
 
 ### Turning it off
 
-Empty `QL_MIWAY_ROUTES` and run `make up`. Hot rows age out with the normal 3-day retention.
+Set `QL_MIWAY_ENABLED=false` and run `make up`. This also stops the export schedule, so
+archive the last day by hand first if you want it. Hot rows age out within 3 days.

@@ -63,7 +63,7 @@ ttc_realtime_30s_job = define_asset_job(
     selection=AssetSelection.assets("ttc_vehicle_positions", "ttc_trip_updates", *_miway_realtime),
     description=(
         "Every-minute realtime feeds: TTC vehicle positions + trip updates, plus MiWay "
-        "when QL_MIWAY_ROUTES is set."
+        "when QL_MIWAY_ENABLED is true."
     ),
 )
 
@@ -97,6 +97,11 @@ static_gtfs_daily_job = define_asset_job(
 miway_static_gtfs_daily_job = define_asset_job(
     name="miway_static_gtfs_daily_job",
     selection=AssetSelection.assets("miway_static_gtfs"),
+)
+
+miway_parquet_export_daily_job = define_asset_job(
+    name="miway_parquet_export_daily_job",
+    selection=AssetSelection.assets("miway_parquet_export"),
 )
 
 # Schedules. All times in America/Toronto for the daily jobs; cron for sub-minute uses minutes only.
@@ -154,6 +159,16 @@ if settings.miway_enabled:
             default_status=DefaultScheduleStatus.RUNNING,
         )
     )
+    # 04:00 UTC: an hour after TTC's export (~9 min), two or more before
+    # daily_partition_maintenance (02:00 Toronto) trims the archived day.
+    schedules.append(
+        build_schedule_from_partitioned_job(
+            miway_parquet_export_daily_job,
+            hour_of_day=4,
+            minute_of_hour=0,
+            default_status=DefaultScheduleStatus.RUNNING,
+        )
+    )
 
 defs = Definitions(
     assets=all_assets,
@@ -166,6 +181,7 @@ defs = Definitions(
         parquet_export_daily_job,
         static_gtfs_daily_job,
         miway_static_gtfs_daily_job,
+        miway_parquet_export_daily_job,
     ],
     schedules=schedules,
 )

@@ -5,10 +5,11 @@ Thin bindings over _realtime.py and static_gtfs.py, like ttc.py. Rows land in th
 realtime.* tables with agency_id = 'miway' and in the 'miway' static_gtfs partitions.
 
 Differences from TTC worth knowing:
-    - Off unless QL_MIWAY_ROUTES is set. It names the routes whose trip updates are
-      stored: all routes on a weekday is 12-18M rows, ~3-5 GB/day at ~284 bytes per row
-      with indexes, against a hot tier that has filled the disk twice. Vehicle positions
-      and alerts are small and kept for every route.
+    - Off unless QL_MIWAY_ENABLED is true.
+    - Shorter hot retention. A weekday is 12-18M trip-update rows, ~3-5 GB at 284 bytes
+      per row with indexes, on a disk that has filled twice. Each day is archived to S3 by
+      miway_parquet_export and then dropped early by daily_partition_maintenance, which
+      keeps QL_MIWAY_HOT_DAYS completed days. An unarchived day is kept for the normal 3.
     - One asset for all three feeds. Each Dagster step is its own ~200 MB process, and
       this one shares TTC's every-minute run.
     - One quick attempt per feed and no asset retry. The next minute is the retry; a
@@ -16,8 +17,8 @@ Differences from TTC worth knowing:
     - Its server labels the feeds application/protocol-buffer and answers 406 to our
       default Accept: application/x-protobuf, so these requests accept anything (HTML
       error pages are still rejected).
-    - The feed gives predicted times without a delay field; delay is predicted minus
-      static schedule, computed at query time.
+    - The feed gives predicted and scheduled times but no delay field, so the delay columns
+      are derived at ingest.
     - route_id equals the public route number ('10'), which overlaps TTC's numbering.
       Always filter by agency_id / feed_id.
 
@@ -72,7 +73,7 @@ def miway_realtime(
 ) -> None:
     settings = get_settings()
     if not settings.miway_enabled:
-        raise RuntimeError("QL_MIWAY_ROUTES is empty: MiWay is off. Set it in .env.")
+        raise RuntimeError("MiWay is off. Set QL_MIWAY_ENABLED=true in .env.")
 
     common: dict[str, Any] = {
         "agency_id": AGENCY_ID,
@@ -97,8 +98,7 @@ def miway_realtime(
         "trip_updates",
         run_trip_updates,
         settings.miway_trip_updates_url,
-        route_ids=settings.miway_route_ids,
-        keep_stopless_cancellations=True,
+        parse_options={"keep_stopless_cancellations": True, "derive_delay": True},
     )
     attempt("service_alerts", run_service_alerts, settings.miway_service_alerts_url)
     attempt("vehicle_positions", run_vehicle_positions, settings.miway_vehicle_positions_url)

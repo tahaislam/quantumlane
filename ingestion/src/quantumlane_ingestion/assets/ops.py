@@ -10,13 +10,16 @@ from __future__ import annotations
 import os
 import tempfile
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
+import psycopg
 import pyarrow as pa
 import pyarrow.parquet as pq
 import structlog
 from dagster import DailyPartitionsDefinition, MetadataValue, asset
 
 from quantumlane_ingestion.resources import PostgresResource, S3Resource
+from quantumlane_ingestion.settings import get_settings
 
 # NOTE: Asset `context` parameters are deliberately unannotated. See assets/ttc.py for rationale.
 
@@ -33,13 +36,16 @@ FRESHNESS_THRESHOLDS = {
     "ttc.service_alerts": (600, 1800, 3600),
 }
 
+REALTIME_PARENTS = ("realtime.vehicle_positions", "realtime.trip_updates")
+
 # Cold-tier export config: which realtime tables get archived, and the timestamp
 # column each is range-partitioned / ordered on.
 EXPORT_FEEDS = {
     "trip_updates": "received_at",
     "vehicle_positions": "received_at",
 }
-EXPORT_CHUNK_ROWS = 200_000
+EXPORT_CHUNK_ROWS = 200_000  # one Parquet row group
+EXPORT_FETCH_ROWS = 20_000  # per round trip; each fetch is held in memory in full
 
 
 @asset(
@@ -172,7 +178,10 @@ def _classify(feed_key: str, lag_s: int | None) -> str:
     name="daily_partition_maintenance",
     group_name="ops",
     compute_kind="python",
-    description="Creates the next 7 days of partitions and detaches partitions older than 30 days.",
+    description=(
+        "Creates the next 7 days of partitions, drops days older than 3, and drops shorter-"
+        "retention agencies' days once their S3 archive is verified."
+    ),
 )
 def daily_partition_maintenance(
     context,
@@ -182,13 +191,12 @@ def daily_partition_maintenance(
     Range partitioning requires the partitions to exist before data lands in them.
     We create 7 days ahead so a missed run doesn't break ingestion the next day.
 
-    Retention: partitions older than 3 days are dropped (detached if attached,
-    then dropped; orphaned tables from prior detach-without-drop behavior are
-    swept up by name pattern). When the Iceberg cold tier (V0.3.3) lands, the
-    archival write becomes an upstream step in the Dagster graph: the partition
-    is archived to Iceberg, the archive is verified, and only then is it dropped.
-    Until then, retention is hot-only with no archival — disposable by design
-    per the V0.3.0 reset.
+    Retention, in two steps:
+      1. Whole days older than 3 are dropped, all agencies together, archived or not.
+         (Detached if attached, then dropped; orphans from the old detach-without-drop
+         behaviour are swept up by name pattern.) This is the hard cap on disk use.
+      2. An agency with shorter retention (MiWay) has its own slice of a day dropped
+         earlier, but only when ops.cold_exports proves that slice is in S3.
     """
     today = date.today()
     created = []
@@ -197,19 +205,28 @@ def daily_partition_maintenance(
         with conn.cursor() as cur:
             for offset in range(0, 8):  # today through today+7
                 day = today + timedelta(days=offset)
-                for parent in ("realtime.vehicle_positions", "realtime.trip_updates"):
-                    name = _partition_name(parent, day)
-                    if _ensure_partition(cur, parent, name, day):
-                        created.append(name)
+                for parent in REALTIME_PARENTS:
+                    base = parent.split(".")[1]
+                    # The day's shape (one slice per agency) is defined once, in SQL.
+                    cur.execute("SELECT ops.ensure_realtime_day(%s, %s)", (base, day))
+                    if cur.fetchone()[0]:
+                        created.append(_partition_name(parent, day))
 
             # Drop partitions whose data is > 3 days old (was: detach-only, which leaked orphans)
             cutoff = today - timedelta(days=3)
             dropped = []
-            for parent in ("realtime.vehicle_positions", "realtime.trip_updates"):
+            for parent in REALTIME_PARENTS:
                 dropped.extend(_drop_old_partitions(cur, parent, cutoff))
         conn.commit()
+
+    # After the commit above: a problem here must never undo or block the hard cap.
+    trimmed, held = _trim_archived(
+        context, postgres, "miway", today - timedelta(days=get_settings().miway_hot_days)
+    )
     context.add_output_metadata(
         {
+            "agency_days_trimmed": MetadataValue.text(", ".join(trimmed) or "none"),
+            "agency_days_held": MetadataValue.text(", ".join(held) or "none"),
             "partitions_created": MetadataValue.int(len(created)),
             "partitions_dropped": MetadataValue.int(len(dropped)),
             "created_names": MetadataValue.text(", ".join(created) if created else "none"),
@@ -224,31 +241,61 @@ def _partition_name(parent: str, day: date) -> str:
     return f"{base}_p{day.strftime('%Y%m%d')}"
 
 
-def _ensure_partition(cur, parent: str, name: str, day: date) -> bool:
-    """Create partition if it doesn't exist. Returns True if created, False if already existed."""
-    schema, _ = parent.split(".")
-    cur.execute(
-        """
-        SELECT EXISTS (
-            SELECT 1 FROM information_schema.tables
-            WHERE table_schema = %s AND table_name = %s
-        )
-        """,
-        (schema, name),
-    )
-    if cur.fetchone()[0]:
-        return False
+def _trim_archived(
+    context: Any, postgres: PostgresResource, agency: str, cutoff: date
+) -> tuple[list[str], list[str]]:
+    """
+    Drop one agency's slice of each day before `cutoff`, if that slice is safely in S3.
 
-    next_day = day + timedelta(days=1)
-    # Partition bounds use [start, end) — half-open intervals.
-    cur.execute(
-        f"""
-        CREATE TABLE {schema}.{name}
-        PARTITION OF {parent}
-        FOR VALUES FROM ('{day.isoformat()}') TO ('{next_day.isoformat()}')
-        """
-    )
-    return True
+    "Safely" = ops.cold_exports has the agency-day with exactly the row count still in
+    Postgres. The ledger row is only written after the upload was read back. A slice that
+    can't be proven archived is held, and falls to the 3-day cap like everything else.
+
+    Each slice gets its own transaction and a short lock_timeout, so a busy table costs
+    one day's delay instead of blocking ingestion or the other slices.
+    Returns (dropped, held) names.
+    """
+    dropped: list[str] = []
+    held: list[str] = []
+    for parent in REALTIME_PARENTS:
+        schema, base = parent.split(".")
+        names = postgres.fetch_all(
+            """
+            SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %s AND c.relkind = 'r' AND c.relname ~ %s
+            ORDER BY 1
+            """,
+            (schema, f"^{base}_p[0-9]{{8}}_{agency}$"),
+        )
+        for (name,) in names:
+            day = datetime.strptime(name.split("_p")[-1][:8], "%Y%m%d").date()
+            if day >= cutoff:
+                continue
+            try:
+                with postgres.connection() as conn, conn.cursor() as cur:
+                    cur.execute("SET LOCAL lock_timeout = '10s'")
+                    cur.execute(f"SELECT COUNT(*) FROM {schema}.{name}")
+                    rows = cur.fetchone()[0]
+                    cur.execute(
+                        "SELECT row_count FROM ops.cold_exports "
+                        "WHERE table_name = %s AND agency_id = %s AND day = %s",
+                        (base, agency, day),
+                    )
+                    archived = cur.fetchone()
+                    if rows and (archived is None or archived[0] != rows):
+                        context.log.warning(
+                            f"{name}: {rows:,} rows in Postgres, archive has "
+                            f"{archived[0] if archived else 'no record'}. Keeping it."
+                        )
+                        held.append(name)
+                        continue
+                    cur.execute(f"DROP TABLE {schema}.{name}")
+                    conn.commit()
+                dropped.append(name)
+            except psycopg.Error as exc:
+                context.log.warning(f"{name}: not trimmed, will retry tomorrow: {exc}")
+                held.append(name)
+    return dropped, held
 
 
 def _drop_old_partitions(cur, parent: str, cutoff: date) -> list[str]:
@@ -301,6 +348,22 @@ def _drop_old_partitions(cur, parent: str, cutoff: date) -> list[str]:
                 cur.execute(f"ALTER TABLE {parent} DETACH PARTITION {schema}.{child_name}")
             cur.execute(f"DROP TABLE IF EXISTS {schema}.{child_name}")
             dropped.append(child_name)
+
+    # Agency slices go with their day. This only catches one left behind on its own.
+    cur.execute(
+        """
+        SELECT c.relname
+        FROM pg_class c
+        JOIN pg_namespace ns ON c.relnamespace = ns.oid
+        WHERE ns.nspname = %s AND c.relkind = 'r' AND NOT c.relispartition
+          AND c.relname ~ %s
+        """,
+        (schema, f"^{base}_p[0-9]{{8}}_[a-z0-9]+$"),
+    )
+    for (name,) in cur.fetchall():
+        if name[len(base) + 2 :][:8] < cutoff.strftime("%Y%m%d"):
+            cur.execute(f"DROP TABLE {schema}.{name}")
+            dropped.append(name)
     return dropped
 
 
@@ -333,21 +396,65 @@ def daily_parquet_export(
     postgres: PostgresResource,
     s3: S3Resource,
 ) -> None:
+    """TTC's cold-tier archival. See _export_agency_day."""
+    _export_agency_day(context, postgres, s3, "ttc")
+
+
+# MiWay archiving starts with the feature; earlier days have no data.
+MIWAY_EXPORT_PARTITIONS = DailyPartitionsDefinition(start_date="2026-12-25")
+
+
+@asset(
+    name="miway_parquet_export",
+    group_name="miway",
+    compute_kind="python",
+    partitions_def=MIWAY_EXPORT_PARTITIONS,
+    description=(
+        "Exports one day of MiWay realtime feeds to the S3 cold tier under miway/. "
+        "Its verified ledger row is what lets the day leave Postgres early."
+    ),
+)
+def miway_parquet_export(
+    context,
+    postgres: PostgresResource,
+    s3: S3Resource,
+) -> None:
     """
-    Cold-tier archival, one Parquet file per feed per day, Hive-style keys
-    (feed/dt=YYYY-MM-DD/part-0.parquet).
+    MiWay's cold-tier archival. Separate from TTC's so that neither can fail the other,
+    each has its own run-time budget, and either can be backfilled alone.
+    """
+    _export_agency_day(context, postgres, s3, "miway")
 
-    Partitioned: `context.partition_key` is a 'YYYY-MM-DD' string naming the day
-    to archive. The nightly schedule targets yesterday's partition; backfills
-    target past partitions. Either way the logic is identical — read that day's
-    rows, write Parquet, upload.
 
-    Backfill caveat: the hot tier keeps only 3 days. A partition older than the
-    oldest hot data finds 0 rows and records status 'skipped_no_data' rather than
-    failing — you cannot recover data retention already dropped.
+def _cold_key(agency: str, table: str, day: date) -> str:
+    """
+    TTC keeps its original keys (trip_updates/dt=...), which existing readers depend on.
+    Other agencies get their own prefix instead of joining those datasets: ids overlap
+    between agencies, so a reader that doesn't filter would silently blend them.
+    """
+    prefix = "" if agency == "ttc" else f"{agency}/"
+    return f"{prefix}{table}/dt={day.isoformat()}/part-0.parquet"
 
-    Memory-safe (named server-side cursor + held-open ParquetWriter) and
-    idempotent (deterministic key; a re-run overwrites that day).
+
+def _export_agency_day(
+    context: Any, postgres: PostgresResource, s3: S3Resource, agency: str
+) -> None:
+    """
+    One Parquet file per table for one agency and one UTC day.
+
+    `context.partition_key` is a 'YYYY-MM-DD' string naming the day to archive. The
+    nightly schedule targets yesterday; backfills target past partitions.
+
+    Backfill caveat: a partition older than the hot tier finds 0 rows and records status
+    'skipped_no_data' rather than failing, and leaves any existing archive alone. You
+    cannot recover data retention already dropped.
+
+    Memory-safe (named server-side cursor + held-open ParquetWriter) and idempotent
+    (deterministic key; a re-run overwrites that day).
+
+    After each upload the object is read back (size) and compared with the local file, and
+    the result goes in ops.cold_exports. A failed check is a warning, not an error: the
+    upload itself succeeded, and the only consequence is that nothing is trimmed early.
     """
     if not s3.is_configured():
         context.log.warning("S3 not configured; skipping export.")
@@ -358,11 +465,14 @@ def daily_parquet_export(
     target_day = datetime.strptime(context.partition_key, "%Y-%m-%d").date()
     day_start = datetime.combine(target_day, datetime.min.time(), tzinfo=UTC)
     day_end = day_start + timedelta(days=1)
+    # A day still being written would be archived short.
+    if day_end > datetime.now(UTC):
+        raise ValueError(f"{target_day} is not over yet (UTC); refusing to archive it.")
 
     client = s3.client()
     bucket = s3.bucket
 
-    context.log.info(f"cold-tier export for partition {target_day} ({day_start} .. {day_end})")
+    context.log.info(f"{agency} cold-tier export for {target_day} ({day_start} .. {day_end})")
 
     per_feed: dict[str, dict] = {}
     any_rows = False
@@ -371,7 +481,7 @@ def daily_parquet_export(
         for table, ts_col in EXPORT_FEEDS.items():
             query = (
                 f"SELECT * FROM realtime.{table} "
-                f"WHERE {ts_col} >= %s AND {ts_col} < %s "
+                f"WHERE {ts_col} >= %s AND {ts_col} < %s AND agency_id = %s "
                 f"ORDER BY {ts_col}"
             )
 
@@ -382,8 +492,8 @@ def daily_parquet_export(
             total_rows = 0
             try:
                 with conn.cursor(name=f"export_{table}_{target_day:%Y%m%d}") as cur:
-                    cur.itersize = EXPORT_CHUNK_ROWS
-                    cur.execute(query, (day_start, day_end))
+                    cur.itersize = EXPORT_FETCH_ROWS
+                    cur.execute(query, (day_start, day_end, agency))
                     schema = _arrow_schema(cur.description)
 
                     batch: list[tuple] = []
@@ -405,7 +515,7 @@ def daily_parquet_export(
                 writer = None
                 any_rows = True
 
-                key = f"{table}/dt={target_day.isoformat()}/part-0.parquet"
+                key = _cold_key(agency, table, target_day)
                 client.upload_file(local_path, bucket, key)
                 size = os.path.getsize(local_path)
 
@@ -414,6 +524,18 @@ def daily_parquet_export(
                     f"({size / 1e6:.2f} MB, zstd)"
                 )
                 per_feed[table] = {"rows": total_rows, "bytes": size}
+                _record_verified(
+                    context,
+                    postgres,
+                    client,
+                    bucket,
+                    key,
+                    local_path,
+                    table=table,
+                    agency=agency,
+                    day=target_day,
+                    rows=total_rows,
+                )
             finally:
                 if writer is not None:
                     writer.close()
@@ -457,13 +579,54 @@ def _arrow_schema(description) -> pa.Schema:
     return pa.schema([(d.name, _ARROW_TYPES.get(d.type_code, pa.string())) for d in description])
 
 
+def _record_verified(
+    context: Any,
+    postgres: PostgresResource,
+    client: Any,
+    bucket: str,
+    key: str,
+    local_path: str,
+    *,
+    table: str,
+    agency: str,
+    day: date,
+    rows: int,
+) -> None:
+    """Read the upload back and, only if everything agrees, write the ledger row."""
+    size = os.path.getsize(local_path)
+    file_rows = pq.read_metadata(local_path).num_rows
+    try:
+        remote_size = client.head_object(Bucket=bucket, Key=key)["ContentLength"]
+    except Exception as exc:
+        context.log.warning(f"{key}: could not verify the upload ({type(exc).__name__}: {exc})")
+        return
+    if remote_size != size or file_rows != rows:
+        context.log.warning(
+            f"{key}: verification mismatch (bytes {remote_size} vs {size}, "
+            f"rows {file_rows} vs {rows}); not recorded as archived."
+        )
+        return
+    postgres.execute(
+        """
+        INSERT INTO ops.cold_exports (table_name, agency_id, day, s3_key, row_count, byte_size)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON CONFLICT (table_name, agency_id, day) DO UPDATE
+            SET s3_key = EXCLUDED.s3_key, row_count = EXCLUDED.row_count,
+                byte_size = EXCLUDED.byte_size, verified_at = NOW()
+        """,
+        (table, agency, day, key, rows, size),
+    )
+
+
 def _write_batch(writer, local_path: str, schema: pa.Schema, batch: list[tuple]):
     """Append a batch of rows to the open ParquetWriter, opening it on first use.
 
     Returns (writer, rows_written).
     """
-    arrow_batch = pa.Table.from_pylist(
-        [dict(zip(schema.names, r, strict=True)) for r in batch], schema=schema
+    # By column, not a dict per row: far less memory on a box with no swap.
+    columns = zip(*batch, strict=True)
+    arrow_batch = pa.Table.from_arrays(
+        [pa.array(col, type=f.type) for col, f in zip(columns, schema, strict=True)], schema=schema
     )
     if writer is None:
         writer = pq.ParquetWriter(local_path, schema, compression="zstd")

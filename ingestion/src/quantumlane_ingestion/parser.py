@@ -53,12 +53,22 @@ def _event_time(stu: Any, field: str) -> datetime | None:
     return datetime.fromtimestamp(event.time, tz=UTC)
 
 
-def _event_delay(stu: Any, field: str) -> int | None:
-    """`arrival`/`departure`.delay in seconds, or None when the block or field is absent."""
+def _event_delay(stu: Any, field: str, derive: bool = False) -> int | None:
+    """
+    `arrival`/`departure`.delay in seconds, or None when the block or field is absent.
+
+    derive: when the feed gives the scheduled time instead of a delay (MiWay), return
+    predicted minus scheduled. Stored at ingest because the static schedule is replaced
+    daily: archived rows could not be compared with the right schedule later (ADR-017).
+    """
     if not stu.HasField(field):
         return None
     event = getattr(stu, field)
-    return event.delay if event.HasField("delay") else None
+    if event.HasField("delay"):
+        return event.delay
+    if derive and event.time > 0 and event.scheduled_time > 0:
+        return event.time - event.scheduled_time
+    return None
 
 
 def vehicle_position_rows(
@@ -141,6 +151,7 @@ def trip_update_rows(
     agency_id: str,
     received_at: datetime,
     keep_stopless_cancellations: bool = False,
+    derive_delay: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Convert TripUpdate entities to row dicts. One row per StopTimeUpdate
@@ -159,7 +170,8 @@ def trip_update_rows(
 
     A cancelled trip normally carries no StopTimeUpdates at all, so one-row-per-stop
     silently drops it. keep_stopless_cancellations=True emits a single row for it with
-    stop_sequence = WHOLE_TRIP_SEQUENCE. Off by default so TTC rows are unchanged.
+    stop_sequence = WHOLE_TRIP_SEQUENCE. Off by default so TTC rows are unchanged, as is
+    derive_delay (see _event_delay).
     """
     fts = feed_timestamp(feed)
     rows: list[dict[str, Any]] = []
@@ -219,9 +231,9 @@ def trip_update_rows(
                     "stop_sequence": stu.stop_sequence if stu.HasField("stop_sequence") else None,
                     "stop_id": stu.stop_id if stu.HasField("stop_id") else None,
                     "arrival_time": _event_time(stu, "arrival"),
-                    "arrival_delay_s": _event_delay(stu, "arrival"),
+                    "arrival_delay_s": _event_delay(stu, "arrival", derive_delay),
                     "departure_time": _event_time(stu, "departure"),
-                    "departure_delay_s": _event_delay(stu, "departure"),
+                    "departure_delay_s": _event_delay(stu, "departure", derive_delay),
                     "stop_schedule_relationship": (
                         stu.schedule_relationship if stu.HasField("schedule_relationship") else None
                     ),

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,7 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 from google.transit import gtfs_realtime_pb2 as rt
 
-from quantumlane_ingestion.assets import _realtime
+from quantumlane_ingestion.assets import _realtime, ops
 from quantumlane_ingestion.assets.ops import _arrow_schema, _write_batch
 from quantumlane_ingestion.parser import WHOLE_TRIP_SEQUENCE, trip_update_rows
 from quantumlane_ingestion.resources import GTFSRTResource
@@ -68,21 +68,29 @@ def test_cancelled_trip_without_stops_is_kept_only_on_request() -> None:
     ]
 
 
-# --- settings: one variable turns it on and bounds storage -----------------------------
+def test_delay_is_derived_from_scheduled_time_only_on_request() -> None:
+    feed = _feed()
+    stop = _trip(feed, "t", "1").stop_time_update.add(stop_sequence=1)
+    stop.departure.time, stop.departure.scheduled_time = 1_800_000_090, 1_800_000_000
+    stop.arrival.time = 1_800_000_000  # no scheduled time: nothing to derive from
+    explicit = _trip(feed, "u", "1").stop_time_update.add(stop_sequence=1).departure
+    explicit.time, explicit.scheduled_time, explicit.delay = 1_800_000_090, 1_800_000_000, 7
+
+    def delays(**options: bool) -> list[tuple[int | None, int | None]]:
+        rows = trip_update_rows(feed, agency_id="x", received_at=NOW, **options)
+        return [(r["arrival_delay_s"], r["departure_delay_s"]) for r in rows]
+
+    assert delays() == [(None, None), (None, 7)]
+    assert delays(derive_delay=True) == [(None, 90), (None, 7)]
 
 
-@pytest.mark.parametrize(
-    ("raw", "enabled", "ids"),
-    [
-        ("", False, frozenset()),
-        (" , ", False, frozenset()),
-        ("1, 2a", True, frozenset({"1", "2A"})),
-        ("all", True, None),
-    ],
-)
-def test_miway_routes_setting(raw: str, enabled: bool, ids: frozenset[str] | None) -> None:
-    s = Settings(miway_routes=raw)
-    assert (s.miway_enabled, s.miway_route_ids) == (enabled, ids)
+# --- settings ------------------------------------------------------------------------------
+
+
+def test_miway_is_off_by_default_and_hot_days_are_capped() -> None:
+    assert Settings().miway_enabled is False
+    with pytest.raises(ValueError):
+        Settings(miway_hot_days=4)  # past the 3-day cap it would do nothing
 
 
 # --- HTTP -------------------------------------------------------------------------------
@@ -119,7 +127,7 @@ class _Pg:
         yield SimpleNamespace(commit=lambda: None)
 
 
-def _poll(monkeypatch: pytest.MonkeyPatch, feed: rt.FeedMessage, routes: Any) -> tuple[Any, int]:
+def _poll(monkeypatch: pytest.MonkeyPatch, feed: rt.FeedMessage) -> tuple[Any, int]:
     stored: list[dict[str, Any]] = []
     monkeypatch.setattr(
         _realtime, "_bulk_insert_trip_updates", lambda _conn, rows: stored.extend(rows)
@@ -136,25 +144,108 @@ def _poll(monkeypatch: pytest.MonkeyPatch, feed: rt.FeedMessage, routes: Any) ->
         agency_id="miway",
         url="u",
         max_feed_age_s=300,
-        route_ids=routes,
     )
     return [r["route_id"] for r in stored], pg.signatures
 
 
-def test_only_listed_routes_are_stored(monkeypatch: pytest.MonkeyPatch) -> None:
-    feed = _feed()
-    for route in ("1", "2"):
-        _trip(feed, f"t{route}", route).stop_time_update.add(stop_sequence=1)
-    assert _poll(monkeypatch, feed, frozenset({"2"})) == (["2"], 1)
-    # Nothing on our route right now is still a live feed, not an outage.
-    assert _poll(monkeypatch, feed, frozenset({"9"})) == ([], 1)
-
-
 def test_frozen_or_empty_feed_does_not_count_as_alive(monkeypatch: pytest.MonkeyPatch) -> None:
-    frozen = _feed(age_s=int(timedelta(hours=1).total_seconds()))
-    _trip(frozen, "t", "1").stop_time_update.add(stop_sequence=1)
-    assert _poll(monkeypatch, frozen, None) == ([], 0)
-    assert _poll(monkeypatch, _feed(), frozenset({"1"})) == ([], 0)
+    def with_trip(feed: rt.FeedMessage) -> rt.FeedMessage:
+        _trip(feed, "t", "1").stop_time_update.add(stop_sequence=1)
+        return feed
+
+    assert _poll(monkeypatch, with_trip(_feed())) == (["1"], 1)
+    assert _poll(monkeypatch, with_trip(_feed(age_s=3600))) == ([], 0)
+    assert _poll(monkeypatch, _feed()) == ([], 0)
+
+
+# --- hot-tier trimming: nothing leaves Postgres unless the archive matches ---------------------
+
+
+class _TrimPg:
+    """Answers the three queries _trim_archived makes and records what it drops."""
+
+    def __init__(self, rows: int, archived: int | None) -> None:
+        self.rows, self.archived, self.dropped = rows, archived, list[str]()
+        self._result: tuple[int] | None = None
+
+    def fetch_all(self, _sql: str, params: Any) -> list[tuple[str]]:
+        base = params[1].removeprefix("^").split("_p[")[0]
+        return [(f"{base}_p2026010{d}_miway",) for d in (3, 4, 5)]
+
+    @contextmanager
+    def connection(self) -> Any:
+        yield self
+
+    @contextmanager
+    def cursor(self) -> Any:
+        yield self
+
+    def commit(self) -> None: ...
+
+    def execute(self, sql: str, params: Any = ()) -> None:
+        if "COUNT(*)" in sql:
+            self._result = (self.rows,)
+        elif "ops.cold_exports" in sql:
+            self._result = None if self.archived is None else (self.archived,)
+        elif "DROP TABLE" in sql:
+            self.dropped.append(sql.split(".")[1])
+
+    def fetchone(self) -> tuple[int] | None:
+        return self._result
+
+
+@pytest.mark.parametrize(
+    ("rows", "archived", "drops"),
+    [(10, 10, True), (10, None, False), (10, 9, False), (0, None, True)],
+)
+def test_trim_requires_a_matching_archive(rows: int, archived: int | None, drops: bool) -> None:
+    pg = _TrimPg(rows, archived)
+    context = SimpleNamespace(log=SimpleNamespace(warning=lambda *_: None))
+    dropped, held = ops._trim_archived(context, pg, "miway", date(2026, 1, 5))  # type: ignore[arg-type]
+    old = [f"{t}_p2026010{d}_miway" for t in ("vehicle_positions", "trip_updates") for d in (3, 4)]
+    assert (dropped, held) == ((old, []) if drops else ([], old))
+    assert pg.dropped == dropped  # and never the 5th, which is inside retention
+
+
+@pytest.mark.parametrize("remote", [None, 1])
+def test_unverified_upload_is_not_recorded(tmp_path: Any, remote: int | None) -> None:
+    path = str(tmp_path / "x.parquet")
+    pq.write_table(pa.table({"a": [1, 2]}), path)
+
+    def head_object(**_: Any) -> dict[str, Any]:
+        if remote is None:
+            raise RuntimeError("403")
+        return {"ContentLength": remote}
+
+    def record(client_head: Any, rows: int) -> list[Any]:
+        ledger: list[Any] = []
+        ops._record_verified(
+            SimpleNamespace(log=SimpleNamespace(warning=lambda *_: None)),
+            SimpleNamespace(execute=lambda _sql, params: ledger.append(params)),  # type: ignore[arg-type]
+            SimpleNamespace(head_object=client_head),
+            "bucket",
+            "key",
+            path,
+            table="trip_updates",
+            agency="miway",
+            day=date(2026, 1, 4),
+            rows=rows,
+        )
+        return ledger
+
+    size = (tmp_path / "x.parquet").stat().st_size
+    assert record(head_object, 2) == []
+    assert record(lambda **_: {"ContentLength": size}, 3) == []
+    assert len(record(lambda **_: {"ContentLength": size}, 2)) == 1
+
+
+def test_agencies_never_share_an_archive_prefix() -> None:
+    day = date(2026, 1, 4)
+    assert ops._cold_key("ttc", "trip_updates", day) == "trip_updates/dt=2026-01-04/part-0.parquet"
+    assert (
+        ops._cold_key("miway", "trip_updates", day)
+        == "miway/trip_updates/dt=2026-01-04/part-0.parquet"
+    )
 
 
 # --- cold-tier export ----------------------------------------------------------------------
