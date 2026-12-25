@@ -8,7 +8,7 @@
 #   miway_return_url      status URL for the return boarding stop
 #   miway_tomorrow_url    schedule URL for the outbound boarding stop
 #
-# Replace notify.YOUR_NOTIFY_SERVICE (3 places) with your notify service or group.
+# Replace notify.YOUR_NOTIFY_SERVICE (2 places) with your notify service or group.
 
 input_select:
   miway_alert_mode:
@@ -19,17 +19,35 @@ input_select:
       - Always
       - "Off"
 
+# No `initial:` anywhere: it would reset your choices on every restart. Anything you leave
+# unset falls back to a working default, so a half-finished setup alerts too much, not
+# too little: no ride day switched on = Mon-Fri; unset or impossible times = 07:00-09:00
+# and 14:00-18:00.
 input_boolean:
   miway_pause:
     name: Pause MiWay alerts (holidays)
     icon: mdi:beach
-
-# No `initial:` anywhere: it would reset your choices on every restart. Until you set
-# them, the window template below falls back to Mon-Fri, 07:00-09:00 and 14:00-18:00.
-input_text:
-  miway_ride_days:
-    name: Ride days (Mon,Tue,...)
-    max: 40
+  miway_ride_mon:
+    name: Ride on Monday
+    icon: mdi:bus-clock
+  miway_ride_tue:
+    name: Ride on Tuesday
+    icon: mdi:bus-clock
+  miway_ride_wed:
+    name: Ride on Wednesday
+    icon: mdi:bus-clock
+  miway_ride_thu:
+    name: Ride on Thursday
+    icon: mdi:bus-clock
+  miway_ride_fri:
+    name: Ride on Friday
+    icon: mdi:bus-clock
+  miway_ride_sat:
+    name: Ride on Saturday
+    icon: mdi:bus-clock
+  miway_ride_sun:
+    name: Ride on Sunday
+    icon: mdi:bus-clock
 
 input_datetime:
   miway_morning_start:
@@ -92,39 +110,62 @@ rest:
           - departures
 
 template:
-  # Is each trip's alert window open right now?
   - binary_sensor:
+      - name: MiWay ride today
+        unique_id: miway_ride_today
+        icon: mdi:calendar-today
+        state: >
+          {% set days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] %}
+          {% set ns = namespace(on=[]) %}
+          {% for d in days if is_state('input_boolean.miway_ride_' ~ d, 'on') %}
+            {% set ns.on = ns.on + [d] %}
+          {% endfor %}
+          {% set on = ns.on or days[:5] %}
+          {% set mode = states('input_select.miway_alert_mode') %}
+          {{ mode != 'Off' and is_state('input_boolean.miway_pause', 'off')
+             and (mode == 'Always' or days[now().weekday()] in on) }}
+      - name: MiWay ride tomorrow
+        unique_id: miway_ride_tomorrow
+        icon: mdi:calendar-arrow-right
+        state: >
+          {% set days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] %}
+          {% set ns = namespace(on=[]) %}
+          {% for d in days if is_state('input_boolean.miway_ride_' ~ d, 'on') %}
+            {% set ns.on = ns.on + [d] %}
+          {% endfor %}
+          {% set on = ns.on or days[:5] %}
+          {% set mode = states('input_select.miway_alert_mode') %}
+          {{ mode != 'Off' and is_state('input_boolean.miway_pause', 'off')
+             and (mode == 'Always' or days[(now() + timedelta(days=1)).weekday()] in on) }}
+
+      # Is each trip's alert window open right now?
       - name: MiWay morning window
         unique_id: miway_morning_window
         icon: mdi:weather-sunset-up
         state: >
-          {% set mode = states('input_select.miway_alert_mode') %}
-          {% set days = states('input_text.miway_ride_days') | lower | replace(' ', '') %}
-          {% set days = days if days not in ['', 'unknown', 'unavailable'] else 'mon,tue,wed,thu,fri' %}
           {% set start = states('input_datetime.miway_morning_start') %}
           {% set end = states('input_datetime.miway_morning_end') %}
-          {% set start, end = (start, end) if start != end else ('07:00', '09:00') %}
-          {% set ride_day = now().strftime('%a') | lower in days.split(',')
-             and is_state('input_boolean.miway_pause', 'off') %}
-          {{ mode != 'Off' and (mode == 'Always' or ride_day)
+          {% set unset = ['00:00:00', 'unknown', 'unavailable'] %}
+          {% set start = '07:00:00' if start in unset else start %}
+          {% set end = '09:00:00' if end in unset else end %}
+          {% set start, end = (start, end) if start < end else ('07:00:00', '09:00:00') %}
+          {{ is_state('binary_sensor.miway_ride_today', 'on')
              and today_at(start) <= now() <= today_at(end) }}
       - name: MiWay afternoon window
         unique_id: miway_afternoon_window
         icon: mdi:weather-sunset-down
         state: >
-          {% set mode = states('input_select.miway_alert_mode') %}
-          {% set days = states('input_text.miway_ride_days') | lower | replace(' ', '') %}
-          {% set days = days if days not in ['', 'unknown', 'unavailable'] else 'mon,tue,wed,thu,fri' %}
           {% set start = states('input_datetime.miway_afternoon_start') %}
           {% set end = states('input_datetime.miway_afternoon_end') %}
-          {% set start, end = (start, end) if start != end else ('14:00', '18:00') %}
-          {% set ride_day = now().strftime('%a') | lower in days.split(',')
-             and is_state('input_boolean.miway_pause', 'off') %}
-          {{ mode != 'Off' and (mode == 'Always' or ride_day)
+          {% set unset = ['00:00:00', 'unknown', 'unavailable'] %}
+          {% set start = '14:00:00' if start in unset else start %}
+          {% set end = '18:00:00' if end in unset else end %}
+          {% set start, end = (start, end) if start < end else ('14:00:00', '18:00:00') %}
+          {{ is_state('binary_sensor.miway_ride_today', 'on')
              and today_at(start) <= now() <= today_at(end) }}
 
       # On only when BOTH answers are recent and QuantumLane says its feed is alive. A
-      # wrong token, a dead server and a dead MiWay feed all turn this off.
+      # wrong token or stop, a dead server and a dead MiWay feed all turn this off.
       - name: MiWay live data
         unique_id: miway_live_data
         device_class: connectivity
@@ -138,8 +179,8 @@ template:
           {% endfor %}
           {{ ns.ok }}
 
-  # Memory of what was already pushed; survives restarts. Lets the automation send
-  # everything outstanding when a window opens without ever repeating an item.
+  # Memory of what was already pushed; survives restarts. Ids that are still active are
+  # always kept, so a notice that lasts for months is never sent twice.
   - triggers:
       - trigger: event
         event_type: miway_notified
@@ -150,13 +191,24 @@ template:
         state: "{{ now().isoformat() }}"
         attributes:
           ids: >
-            {{ ((this.attributes.get('ids') or []) + trigger.event.data.ids)[-150:] }}
+            {% set active = ((state_attr('sensor.miway_outbound', 'items') or [])
+               + (state_attr('sensor.miway_return', 'items') or [])) | map(attribute='id') | list %}
+            {% set old = this.attributes.get('ids') or [] %}
+            {{ old | select('in', active) | list + (old | reject('in', active) | list)[-150:]
+               + trigger.event.data.ids }}
 
 automation:
+  # Runs every minute as well as on changes. The memory makes that harmless, and it means
+  # nothing depends on catching one particular event: not a restart inside a window, not a
+  # push that failed (it isn't remembered, so the next minute tries again).
   - id: miway_notify
-    alias: MiWay - notify new problems
+    alias: MiWay - notify
     mode: queued
+    max: 5
+    max_exceeded: silent
     triggers:
+      - trigger: time_pattern
+        minutes: "*"
       - trigger: state
         entity_id:
           - sensor.miway_outbound
@@ -171,13 +223,25 @@ automation:
       - variables:
           new_items: >
             {% set seen = state_attr('sensor.miway_notified', 'ids') or [] %}
+            {% set live = states.binary_sensor.miway_live_data %}
             {% set ns = namespace(items=[]) %}
-            {% for window, s in [
-                 ('binary_sensor.miway_morning_window', 'sensor.miway_outbound'),
-                 ('binary_sensor.miway_afternoon_window', 'sensor.miway_return')] %}
-              {% if is_state(window, 'on') %}
+            {% for name, s in [('morning', 'sensor.miway_outbound'),
+                               ('afternoon', 'sensor.miway_return')] %}
+              {% if is_state('binary_sensor.miway_' ~ name ~ '_window', 'on') %}
+                {# Blind for 3+ minutes: once per outage and window. Then once when it ends. #}
+                {% set prefix = 'blind:' ~ now().date() ~ ':' ~ name ~ ':' %}
+                {% set told = seen | select('search', '^' ~ prefix) | list %}
+                {% if live and live.state != 'on' %}
+                  {% set id = prefix ~ live.last_changed.isoformat() %}
+                  {% if now() - live.last_changed >= timedelta(minutes=3) and id not in seen %}
+                    {% set ns.items = ns.items + [{'id': id, 'text':
+                       '⚠️ No fresh bus data. Silence does NOT mean the bus is on time: check the MiWay site.'}] %}
+                  {% endif %}
+                {% elif told and 'back:' ~ told[-1] not in seen %}
+                  {% set ns.items = ns.items + [{'id': 'back:' ~ told[-1], 'text': 'Bus data is back.'}] %}
+                {% endif %}
                 {% for i in state_attr(s, 'items') or [] if i.id not in seen %}
-                  {% set ns.items = ns.items + [i] %}
+                  {% set ns.items = ns.items + [{'id': i.id, 'text': i.text}] %}
                 {% endfor %}
               {% endif %}
             {% endfor %}
@@ -191,47 +255,19 @@ automation:
           data:
             group: miway
             priority: high
-            ttl: 0
+            # Keep trying for 10 minutes if the phone is briefly offline. (0 would throw the
+            # message away.)
+            ttl: 600
             push:
               interruption-level: time-sensitive
       - event: miway_notified
         event_data:
           ids: "{{ new_items | map(attribute='id') | list }}"
-      # Both sensors can change in the same second. Hold this run until the memory has the
+      # Two triggers can fire in the same second. Hold this run until the memory has the
       # new ids, or the queued second run would send the same items again.
       - wait_template: >
           {{ (new_items | last).id in (state_attr('sensor.miway_notified', 'ids') or []) }}
         timeout: "00:00:10"
-
-  - id: miway_blind
-    alias: MiWay - warn when live data is down
-    triggers:
-      - trigger: state
-        entity_id: binary_sensor.miway_live_data
-        to: "off"
-        for: "00:03:00"
-      - trigger: state
-        entity_id:
-          - binary_sensor.miway_morning_window
-          - binary_sensor.miway_afternoon_window
-        to: "on"
-    conditions:
-      - condition: state
-        entity_id: binary_sensor.miway_live_data
-        state: "off"
-      - condition: or
-        conditions:
-          - condition: state
-            entity_id: binary_sensor.miway_morning_window
-            state: "on"
-          - condition: state
-            entity_id: binary_sensor.miway_afternoon_window
-            state: "on"
-    actions:
-      - action: notify.YOUR_NOTIFY_SERVICE
-        data:
-          title: MiWay alerts are blind right now
-          message: No fresh bus data, so silence does not mean the bus is on time. Check the MiWay site.
 
   - id: miway_evening
     alias: MiWay - tomorrow's buses
@@ -239,14 +275,9 @@ automation:
       - trigger: time
         at: "20:30:00"
     conditions:
-      - condition: template
-        value_template: >
-          {% set days = states('input_text.miway_ride_days') | lower | replace(' ', '') %}
-          {% set days = days if days not in ['', 'unknown', 'unavailable'] else 'mon,tue,wed,thu,fri' %}
-          {% set tomorrow = (now() + timedelta(days=1)).strftime('%a') | lower %}
-          {% set mode = states('input_select.miway_alert_mode') %}
-          {{ mode == 'Always' or (mode == 'Ride days' and tomorrow in days.split(',')
-             and is_state('input_boolean.miway_pause', 'off')) }}
+      - condition: state
+        entity_id: binary_sensor.miway_ride_tomorrow
+        state: "on"
     actions:
       - action: notify.YOUR_NOTIFY_SERVICE
         data:

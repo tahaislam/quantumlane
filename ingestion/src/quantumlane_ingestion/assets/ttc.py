@@ -6,7 +6,7 @@ The asset bodies live in the agency-agnostic modules:
     - static_gtfs.py full-replace of this feed's static_gtfs.* partitions
 
 This module only declares the TTC assets (names, groups, cadence descriptions) and
-binds them to TTC's URLs and agency_id. See go.py for the second agency.
+binds them to TTC's URLs and agency_id. See miway.py for the second agency.
 
 Failure handling (realtime):
     Any uncaught exception is recorded in ops.ingestion_failures with a sample

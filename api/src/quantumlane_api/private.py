@@ -63,14 +63,20 @@ def _fetch_all(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _routes_and_stops(routes: str, stops: str) -> tuple[list[str], list[str]]:
-    route_ids, stop_ids = mc.parse_codes(routes), mc.parse_codes(stops)
+    try:
+        route_ids, stop_ids = mc.parse_codes(routes), mc.parse_codes(stops)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not route_ids or not stop_ids:
         raise HTTPException(status_code=400, detail="routes and stops are both required")
-    bad_routes, bad_stops = mc.unknown_codes(_fetch_all, route_ids, stop_ids)
+    bad_routes, bad_stops = mc.unserved_codes(_fetch_all, route_ids, stop_ids)
     if bad_routes or bad_stops:
         raise HTTPException(
             status_code=400,
-            detail=f"not in the loaded MiWay schedule: routes={bad_routes} stops={bad_stops}",
+            detail=(
+                "no boardable service from today on in the loaded MiWay schedule for "
+                f"routes={bad_routes} stops={bad_stops} in this combination"
+            ),
         )
     return route_ids, stop_ids
 
@@ -80,7 +86,8 @@ def miway_status(
     routes: str,
     stops: str,
     min_delay_minutes: Annotated[int, Query(ge=3, le=120)] = 10,
-    lookahead_minutes: Annotated[int, Query(ge=10, le=240)] = 90,
+    min_early_minutes: Annotated[int, Query(ge=0, le=30)] = 3,
+    lookahead_minutes: Annotated[int, Query(ge=10, le=240)] = 60,
 ) -> dict[str, Any]:
     """Next buses at the boarding stops, what is wrong with them, and relevant alerts."""
     route_ids, stop_ids = _routes_and_stops(routes, stops)
@@ -90,6 +97,7 @@ def miway_status(
             routes=route_ids,
             stops=stop_ids,
             min_delay_minutes=min_delay_minutes,
+            min_early_minutes=min_early_minutes,
             lookahead_minutes=lookahead_minutes,
         ),
     )

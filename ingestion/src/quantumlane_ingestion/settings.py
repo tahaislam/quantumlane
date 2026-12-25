@@ -67,11 +67,10 @@ class Settings(BaseSettings):
     )
     miway_hot_days: int = Field(
         default=1,
-        ge=0,
-        le=3,
         description=(
             "Completed UTC days of MiWay kept in Postgres besides today, once archived to "
-            "S3. Each weekday is ~3-5 GB. TTC keeps 3."
+            "S3. Each weekday is ~3-5 GB. Clamped to 0-3 where used, not rejected here: a "
+            "bad value would stop the whole code location, TTC included."
         ),
     )
     miway_vehicle_positions_url: str = Field(

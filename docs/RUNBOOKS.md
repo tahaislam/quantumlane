@@ -181,7 +181,9 @@ silently leaves the old version running:
   ```bash
   make build && make up
   ```
-  A plain `restart` reuses the OLD image and is not enough.
+  A plain `restart` reuses the OLD image and is not enough. If the pull brought a new
+  file in `db/migrations/`, run `make migrate` **before** `make up` (step 3): new code may
+  need the new schema, and TTC ingestion is down until it has it.
 
 - **Compose definition** (`ports:`, `environment:`, `volumes:` in
   `docker-compose.yml`) — apply by recreating changed services:
@@ -203,7 +205,7 @@ silently leaves the old version running:
 
 ### 3. Migrations
 
-If the change added a migration:
+If the change added a migration, between `make build` and `make up`:
 
 ```bash
 make migrate          # apply
@@ -270,11 +272,10 @@ migrations and shared code apply to TTC either way.
 df -h /
 ```
 
-With S3 configured, allow about 10 GB: today plus one completed day at ~3-5 GB each.
-Without S3 nothing is trimmed early, so allow about 20 GB.
-
-Trimming starts with the first day created after the migration. The day you migrate on, and
-any day not yet archived, stays for the normal 3 days.
+Allow about **17 GB** free. A weekday is ~3-5 GB, and trimming runs around 02:00 Toronto
+time, so just before it there are two completed days plus the start of a third (~12 GB). In
+the first week it is more, because the day you migrate on can't be split by agency and stays
+for the full 3 days. Without S3 nothing is trimmed early: allow about 20 GB, permanently.
 
 ```bash
 QL_MIWAY_ENABLED=true
@@ -283,6 +284,9 @@ QL_PRIVATE_API_TOKEN=<output of: openssl rand -hex 32>
 ```
 
 ### 2. Migrate first, then rebuild
+
+**Not between 03:00 and 04:30 UTC** (22:00-00:30 Toronto, depending on DST): the nightly
+exports are running, and the migrations need the tables they read.
 
 The new ingestion code, TTC's included, needs 0008 and 0009. In the other order TTC
 ingestion fails until the migrations run.
@@ -325,8 +329,11 @@ SELECT relname, pg_size_pretty(pg_total_relation_size(oid)) FROM pg_class
 ```
 
 `daily_partition_maintenance` lists what it dropped and what it held back, and why. A day
-held for "no record" means its export failed: fix the cause, then materialize that day's
-`miway_parquet_export` partition from the UI before the 3-day cap takes it.
+held for "no record" means its export failed. The next night's `miway_parquet_export` retries
+it; to do it sooner, materialize that day's partition from the UI.
+
+If `daily_partition_maintenance` itself is red with "dropped at the 3-day cap without an
+archive", that data is gone from both tiers. Record it in `DATA_GAPS.md` and fix the export.
 
 Run `df -h /` again. Then set up Home Assistant: `ops/homeassistant/README.md`.
 

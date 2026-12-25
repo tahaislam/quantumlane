@@ -13,11 +13,16 @@ Item kinds:
     cancelled     the feed marks the trip cancelled
     skipped       the bus is running but will not serve this stop (detour, closed stop)
     delay         predicted at least min_delay_minutes late at this stop
-    early         predicted at least EARLY_MIN minutes early: easier to miss than a late bus
-    not_tracking  should have left its first stop 5+ minutes ago but has not been in the
-                  feed for 5 minutes. It may not be running, or it may only have lost
+    early         predicted at least min_early_minutes early and due within EARLY_WITHIN:
+                  easier to miss than a late bus
+    not_tracking  should have started its trip, but no bus has been assigned to it in live
+                  tracking for 5 minutes. It may not be running, or it may only have lost
                   tracking; the text says so.
     alert         a published service alert for the route (and stop, if it names stops)
+    no_service    nothing at all is scheduled at these stops today
+
+Only rows with a vehicle_id are live. MiWay also lists trips that have no bus yet, with
+predictions copied from the schedule; reading those as "on time" would be a false all-clear.
 
 Trust: `feed_ok` is computed from the last SUCCESSFUL poll of each feed, directly, not
 from another job's snapshot, so nothing in between can report a stale "healthy".
@@ -29,9 +34,10 @@ local midnight and may exceed 24h, so yesterday's service day is always consider
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -49,14 +55,28 @@ DELAY_BANDS_MIN = (5, 10, 15, 20, 30, 45, 60, 90, 120)
 # prediction hovering around the threshold doesn't notify over and over.
 DELAY_HYSTERESIS_MIN = 2
 
-EARLY_MIN = 3
+# MiWay's predictions exaggerate earliness far ahead: a bus shown 7 minutes early half an
+# hour out usually holds at a timing point. Measured on ~2,000 stop visits (holiday
+# service), waiting until it is this close still caught ~94% of buses 3+ minutes early.
+EARLY_WITHIN = timedelta(minutes=10)
+
+# Every trip observed live had its bus assigned before it started; allow some slack.
+NOT_TRACKING_GRACE = timedelta(minutes=3)
+# A bus that is cancelled, skipping or untracked stays listed this long after it was last
+# expected. Someone may be standing at the stop waiting for exactly that bus.
+PROBLEM_LINGER = timedelta(minutes=10)
+# How long a bus may be missing from the feed before that is worth saying.
+NOT_TRACKING_AFTER = timedelta(minutes=5)
 
 MAX_ALERT_TEXT = 220
 
 
 def parse_codes(raw: str | None) -> list[str]:
-    """'10, 42a,10' -> ['10', '42A']; order kept, duplicates dropped."""
-    return list(dict.fromkeys(c.strip().upper() for c in (raw or "").split(",") if c.strip()))
+    """'10, 42a,10' -> ['10', '42A']; order kept, duplicates dropped. ValueError if odd."""
+    codes = list(dict.fromkeys(c.strip().upper() for c in (raw or "").split(",") if c.strip()))
+    if bad := [c for c in codes if not re.fullmatch(r"[A-Z0-9_-]{1,20}", c)]:
+        raise ValueError(f"not a route or stop number: {bad!r}")
+    return codes
 
 
 def delay_band(minutes: float) -> int:
@@ -98,27 +118,39 @@ active AS (
 """
 
 
-def unknown_codes(
+def unserved_codes(
     fetch_all: FetchAll, routes: Sequence[str], stops: Sequence[str]
 ) -> tuple[list[str], list[str]]:
     """
-    Requested routes / stops that are not in the loaded schedule. A typo must be an
-    error: "no disruptions" for a stop that doesn't exist is the worst possible answer.
+    Requested routes that call at none of the stops, and stops served by none of the
+    routes, from today on. That must be an error. A typo that happens to be a real stop, a
+    discontinued route, or an expired or empty schedule would otherwise report "nothing
+    wrong" forever.
     """
     rows = fetch_all(
         """
-        SELECT 'route' AS kind, upper(route_id) AS code FROM static_gtfs.routes
-        WHERE feed_id = 'miway' AND upper(route_id) = ANY(%(routes)s)
-        UNION ALL
-        SELECT 'stop', upper(stop_id) FROM static_gtfs.stops
-        WHERE feed_id = 'miway' AND upper(stop_id) = ANY(%(stops)s)
+        WITH today AS (SELECT (NOW() AT TIME ZONE 'America/Toronto')::date AS d),
+        upcoming AS (
+            SELECT service_id FROM static_gtfs.calendar, today
+            WHERE feed_id = 'miway' AND end_date >= today.d
+            UNION
+            SELECT service_id FROM static_gtfs.calendar_dates, today
+            WHERE feed_id = 'miway' AND exception_type = 1 AND exception_date >= today.d
+        )
+        SELECT DISTINCT t.route_id, st.stop_id
+        FROM static_gtfs.stop_times st
+        JOIN static_gtfs.trips t ON t.feed_id = 'miway' AND t.trip_id = st.trip_id
+        JOIN upcoming ON upcoming.service_id = t.service_id
+        WHERE st.feed_id = 'miway' AND st.stop_id = ANY(%(stops)s)
+          AND t.route_id = ANY(%(routes)s) AND COALESCE(st.pickup_type, 0) <> 1
         """,
         {"routes": list(routes), "stops": list(stops)},
     )
-    known = {(r["kind"], r["code"]) for r in rows}
+    served_routes = {r["route_id"] for r in rows}
+    served_stops = {r["stop_id"] for r in rows}
     return (
-        [r for r in routes if ("route", r) not in known],
-        [s for s in stops if ("stop", s) not in known],
+        [r for r in routes if r not in served_routes],
+        [s for s in stops if s not in served_stops],
     )
 
 
@@ -148,7 +180,8 @@ class TripQuery:
     routes: list[str]
     stops: list[str]  # boarding stops
     min_delay_minutes: int = 10
-    lookahead_minutes: int = 90
+    min_early_minutes: int = 3  # 0 = never report early buses
+    lookahead_minutes: int = 60
     alert_horizon_hours: int = 48
 
 
@@ -174,6 +207,7 @@ def departures(fetch_all: FetchAll, q: TripQuery) -> list[dict[str, Any]]:
             JOIN static_gtfs.stop_times st
               ON st.feed_id = 'miway' AND st.trip_id = t.trip_id
              AND st.stop_id = ANY(%(stops)s)
+             AND COALESCE(st.pickup_type, 0) <> 1  -- drop-off only: nobody can board
             WHERE t.feed_id = 'miway' AND t.route_id = ANY(%(routes)s)
         ),
         near AS (
@@ -191,40 +225,50 @@ def departures(fetch_all: FetchAll, q: TripQuery) -> list[dict[str, Any]]:
             WHERE agency_id = 'miway' AND received_at > NOW() - INTERVAL '4 minutes'
         )
         SELECT n.route_id, n.trip_id, n.d AS service_date, n.trip_headsign, n.stop_id,
-               n.scheduled, n.trip_starts, here.predicted,
-               here.skipped IS TRUE AS skipped,
-               trip.cancelled IS TRUE AS cancelled,
-               trip.in_latest IS TRUE AS in_latest,
-               trip.seen_recently IS TRUE AS seen_recently,
+               n.scheduled, n.trip_starts,
+               now_.cancelled IS TRUE AS cancelled,
+               now_.skipped IS TRUE AS skipped,
+               live.at AS live_at,
+               live.at = latest.ts AS in_latest,
+               here.predicted,
                peak.delay_s AS peak_delay_s
         FROM near n
         CROSS JOIN latest
+        -- What the latest poll says about the trip and this stop, bus or no bus.
         LEFT JOIN LATERAL (
-            SELECT bool_or(u.received_at = latest.ts) AS in_latest,
-                   bool_or(u.received_at = latest.ts
-                           AND u.schedule_relationship IN (3, 7)) AS cancelled,
-                   TRUE AS seen_recently
+            SELECT bool_or(u.schedule_relationship IN (3, 7)) AS cancelled,
+                   bool_or(u.stop_sequence = n.stop_sequence
+                           AND u.stop_schedule_relationship = 1) AS skipped
             FROM realtime.trip_updates u
             WHERE u.agency_id = 'miway' AND u.trip_id = n.trip_id
-              AND u.received_at > NOW() - INTERVAL '5 minutes'
+              AND u.received_at = latest.ts
               AND (u.start_date IS NULL OR u.start_date = n.d)
-            HAVING COUNT(*) > 0
-        ) trip ON TRUE
+        ) now_ ON TRUE
+        -- The last poll in which the trip had a bus, and its prediction for this stop then.
         LEFT JOIN LATERAL (
-            SELECT COALESCE(u.departure_time, u.arrival_time) AS predicted,
-                   u.stop_schedule_relationship = 1 AS skipped
+            SELECT MAX(u.received_at) AS at
             FROM realtime.trip_updates u
             WHERE u.agency_id = 'miway' AND u.trip_id = n.trip_id
-              AND u.received_at = latest.ts AND u.stop_sequence = n.stop_sequence
+              AND u.vehicle_id IS NOT NULL
+              AND u.received_at > NOW() - INTERVAL '3 hours'
+              AND (u.start_date IS NULL OR u.start_date = n.d)
+        ) live ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT COALESCE(u.departure_time, u.arrival_time) AS predicted
+            FROM realtime.trip_updates u
+            WHERE u.agency_id = 'miway' AND u.trip_id = n.trip_id
+              AND u.received_at = live.at AND u.stop_sequence = n.stop_sequence
               AND (u.start_date IS NULL OR u.start_date = n.d)
             LIMIT 1
         ) here ON TRUE
+        -- Worst delay so far, so an easing or hovering delay isn't news again.
         LEFT JOIN LATERAL (
             SELECT MAX(EXTRACT(EPOCH FROM
                        COALESCE(u.departure_time, u.arrival_time) - n.scheduled)) AS delay_s
             FROM realtime.trip_updates u
             WHERE here.predicted > n.scheduled + INTERVAL '3 minutes'
               AND u.agency_id = 'miway' AND u.trip_id = n.trip_id
+              AND u.vehicle_id IS NOT NULL
               AND u.received_at > NOW() - INTERVAL '3 hours'
               AND u.stop_sequence = n.stop_sequence
               AND (u.start_date IS NULL OR u.start_date = n.d)
@@ -234,33 +278,48 @@ def departures(fetch_all: FetchAll, q: TripQuery) -> list[dict[str, Any]]:
         {"routes": q.routes, "stops": q.stops, "lookahead": q.lookahead_minutes},
     )
     now = datetime.now(UTC)
-    return [d for r in rows if (d := classify(r, now, q.min_delay_minutes))]
+    return [d for r in rows if (d := classify(r, now, q.min_delay_minutes, q.min_early_minutes))]
 
 
-def classify(r: dict[str, Any], now: datetime, min_delay: int) -> dict[str, Any] | None:
-    """One scheduled bus + its realtime state -> a departure, or None if it's gone."""
-    scheduled, predicted = r["scheduled"], r["predicted"]
-    if (predicted or scheduled).timestamp() < now.timestamp() - 60:
+def classify(
+    r: dict[str, Any], now: datetime, min_delay: int, min_early: int = 3
+) -> dict[str, Any] | None:
+    """
+    One scheduled bus + its realtime state -> a departure, or None once it's gone.
+
+    live_at / predicted describe the last poll in which the trip had a bus, which may be
+    older than the latest one. A bus that was late and then vanished, was cancelled or
+    started skipping the stop is judged by when it was last EXPECTED, not by its schedule:
+    by the schedule it is already gone, and the alert would never be raised.
+    """
+    scheduled, predicted, live_at = r["scheduled"], r["predicted"], r["live_at"]
+    passed = live_at and (predicted is None or predicted <= live_at + timedelta(seconds=60))
+    if passed and not r["skipped"]:  # a skipped stop carries no time either
         return None
+    expected = max(scheduled, predicted) if predicted else scheduled
 
-    delay = (predicted - scheduled).total_seconds() / 60 if predicted else None
+    delay = None
     band = 0
-    if r["cancelled"]:
-        status = "cancelled"
-    elif r["skipped"]:
-        status = "skipped"
-    elif delay is not None:
+    if r["cancelled"] or r["skipped"]:
+        status = "cancelled" if r["cancelled"] else "skipped"
+        predicted = None
+    elif r["in_latest"] and predicted:
+        if predicted < now - timedelta(seconds=60):
+            return None
+        delay = (predicted - scheduled).total_seconds() / 60
         peak = max(float(r["peak_delay_s"] or 0) / 60, delay)
         late = peak >= min_delay and delay >= min_delay - DELAY_HYSTERESIS_MIN
-        status = "delay" if late else "early" if delay <= -EARLY_MIN else "live"
+        early = 0 < min_early <= -delay and predicted - now <= EARLY_WITHIN
+        status = "delay" if late else "early" if early else "live"
         band = delay_band(peak) if late else 0
-    elif r["in_latest"]:
-        # The bus is in the feed but this stop is no longer ahead of it: it left early.
-        return None
-    elif not r["seen_recently"] and (now - r["trip_starts"]).total_seconds() > 300:
-        status = "not_tracking"
     else:
-        status = "scheduled"  # not under way yet, so nothing to expect in the feed
+        predicted = None
+        lost = live_at is None or now - live_at > NOT_TRACKING_AFTER
+        overdue = now - r["trip_starts"] > NOT_TRACKING_GRACE
+        # "scheduled": not under way yet, or missing for only a poll or two.
+        status = "not_tracking" if lost and overdue else "scheduled"
+    if predicted is None and now > expected + PROBLEM_LINGER:
+        return None
 
     return {
         "route": r["route_id"],
@@ -285,28 +344,55 @@ def departure_item(d: dict[str, Any]) -> dict[str, Any] | None:
         return None
     # trip_ids repeat every service day, so the date is part of the identity.
     item_id = f"{kind}:{d['service_date']}:{d['trip_id']}:{d['stop']}"
-    if kind == "skipped":
-        # A closed stop is skipped by every bus, for weeks. Once a day per stop is enough.
-        item_id = f"{kind}:{d['service_date']}:{d['route']}:{d['stop']}"
+    if kind == "delay":
+        item_id += f":{d['band']}"
     bus = f"{d['scheduled_local']} bus {d['headsign'] or d['route']}"
     text = {
         "cancelled": f"{bus}: CANCELLED",
         "skipped": f"{bus}: will NOT stop at {d['stop']}",
         "delay": f"{bus}: {d['delay_minutes']} min late, now {d['predicted_local']}",
         "early": f"{bus}: {-(d['delay_minutes'] or 0)} min EARLY, now {d['predicted_local']}",
-        "not_tracking": f"{bus}: not showing in live tracking, may not be running",
+        "not_tracking": f"{bus}: no bus assigned in live tracking, may not be running",
     }[kind]
-    if kind == "delay":
-        item_id += f":{d['band']}"
     return {"id": item_id, "kind": kind, "text": text}
+
+
+def departure_items(buses: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Items for all departures. Skips are per bus, unless every upcoming bus of a route skips
+    the stop (a closed stop, often for weeks): then one item a day says exactly that.
+    """
+    by_stop: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for d in buses:
+        by_stop.setdefault((d["route"], d["stop"]), []).append(d)
+    closed = {
+        key
+        for key, group in by_stop.items()
+        if len(group) > 1 and all(d["status"] == "skipped" for d in group)
+    }
+    items: dict[str, dict[str, Any]] = {}
+    for d in buses:
+        if (d["route"], d["stop"]) in closed:
+            item = {
+                "id": f"closed:{d['service_date']}:{d['route']}:{d['stop']}",
+                "kind": "skipped",
+                "text": f"No route {d['route']} buses are stopping at {d['stop']} right now",
+            }
+        else:
+            item = departure_item(d)
+        if item:
+            items.setdefault(item["id"], item)
+    return list(items.values())
 
 
 def alerts(fetch_all: FetchAll, q: TripQuery) -> list[dict[str, Any]]:
     """
     Alerts still in the feed that concern these buses. An alert that names routes must
-    name one of ours, and one that names stops must name one of ours: MiWay publishes
-    dozens of long-running "stop X moved" notices per route that are noise elsewhere.
-    An alert naming neither is network-wide and kept.
+    name one of ours. One that also names stops must name one of ours too: MiWay publishes
+    dozens of long-running "stop X moved" notices per route that are noise elsewhere. That
+    stop filter only applies to single-route alerts: with several routes the stored lists
+    no longer say which stop belongs to which route, so the alert is shown. An alert naming
+    neither is network-wide and kept.
     """
     rows = fetch_all(
         """
@@ -318,20 +404,27 @@ def alerts(fetch_all: FetchAll, q: TripQuery) -> list[dict[str, Any]]:
           AND (active_period_start IS NULL
                OR active_period_start < NOW() + make_interval(hours => %(horizon)s))
           AND (cardinality(affected_routes) = 0 OR affected_routes && %(routes)s::text[])
-          AND (cardinality(affected_stops) = 0 OR affected_stops && %(stops)s::text[])
+          AND (cardinality(affected_stops) = 0 OR affected_stops && %(stops)s::text[]
+               OR cardinality(affected_routes) > 1)
         ORDER BY first_seen_at DESC, alert_id
         """,
         {"routes": q.routes, "stops": q.stops, "horizon": q.alert_horizon_hours},
     )
-    return [
-        {
-            "id": f"alert:{r['alert_id']}",
-            "kind": "alert",
-            "text": alert_text(r["header_text"], r["description_text"]),
-            "first_seen_at": _iso(r["first_seen_at"]),
-        }
-        for r in rows
-    ]
+    out = []
+    for r in rows:
+        text = alert_text(r["header_text"], r["description_text"])
+        # The wording is part of the id: MiWay edits alerts in place, and "minor detour"
+        # becoming "no service" has to be news.
+        version = hashlib.sha256(text.encode()).hexdigest()[:8]
+        out.append(
+            {
+                "id": f"alert:{r['alert_id']}:{version}",
+                "kind": "alert",
+                "text": text,
+                "first_seen_at": _iso(r["first_seen_at"]),
+            }
+        )
+    return out
 
 
 def alert_text(header: str | None, description: str | None) -> str:
@@ -350,8 +443,9 @@ def status(fetch_all: FetchAll, q: TripQuery) -> dict[str, Any]:
         buses = [
             {**b, "status": "scheduled"} if b["status"] == "not_tracking" else b for b in buses
         ]
-    found = [i for b in buses if (i := departure_item(b))] + alerts(fetch_all, q)
-    items = list({i["id"]: i for i in reversed(found)}.values())[::-1]  # first of each id
+    items = departure_items(buses) + alerts(fetch_all, q)
+    if not buses and (item := no_service_item(fetch_all, q)):
+        items.insert(0, item)
     ids = [i["id"] for i in items]
     return {
         "generated_at": datetime.now(UTC).isoformat(),
@@ -362,6 +456,18 @@ def status(fetch_all: FetchAll, q: TripQuery) -> dict[str, Any]:
         "fingerprint": fingerprint(ids),
         "items": items,
         "departures": buses[:8],
+    }
+
+
+def no_service_item(fetch_all: FetchAll, q: TripQuery) -> dict[str, Any] | None:
+    """An item when nothing is scheduled at these stops today: an empty list isn't "fine"."""
+    today = datetime.now(TORONTO).date()
+    if schedule(fetch_all, routes=q.routes, stops=q.stops, service_date=today, limit=1)["count"]:
+        return None
+    return {
+        "id": f"no_service:{today}:{'+'.join(q.routes)}:{'+'.join(q.stops)}",
+        "kind": "no_service",
+        "text": f"No route {', '.join(q.routes)} buses are scheduled at {', '.join(q.stops)} today",
     }
 
 
@@ -399,6 +505,7 @@ def schedule(
         JOIN active ON active.service_id = t.service_id
         JOIN static_gtfs.stop_times st
           ON st.feed_id = 'miway' AND st.trip_id = t.trip_id AND st.stop_id = ANY(%(stops)s)
+         AND COALESCE(st.pickup_type, 0) <> 1
         WHERE t.feed_id = 'miway' AND t.route_id = ANY(%(routes)s)
           AND (%(after)s::interval IS NULL OR st.departure_time >= %(after)s::interval)
           AND (%(before)s::interval IS NULL OR st.departure_time <= %(before)s::interval)

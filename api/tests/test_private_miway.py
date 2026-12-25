@@ -33,13 +33,13 @@ def with_token() -> Iterator[None]:
 
 
 def _db(sql: str, params: Any = ()) -> list[dict[str, Any]]:
-    """Knows route 1 and stop 0001; everything else is empty."""
-    if "AS kind" in sql:
-        return [
-            {"kind": k, "code": c}
-            for k, c, asked in (("route", "1", "routes"), ("stop", "0001", "stops"))
-            if c in params[asked]
-        ]
+    """Route 1 serves stop 0001 and nothing else is in the database."""
+    if (
+        "SELECT DISTINCT t.route_id" in sql
+        and "1" in params["routes"]
+        and "0001" in params["stops"]
+    ):
+        return [{"route_id": "1", "stop_id": "0001"}]
     return []
 
 
@@ -65,12 +65,22 @@ def test_no_poll_on_record_means_silence_is_not_trusted(
     with patch("quantumlane_api.db.fetch_all", side_effect=_db):
         r = api_client.get(URL, headers=AUTH)
     assert r.status_code == 200
-    assert (r.json()["count"], r.json()["feed_ok"]) == (0, False)
+    body = r.json()
+    assert body["feed_ok"] is False
+    # And an empty timetable is reported, not passed off as "nothing wrong".
+    assert [i["kind"] for i in body["items"]] == ["no_service"]
     assert r.headers["cache-control"] == "no-store"
 
 
 @pytest.mark.parametrize(
-    "query", ["routes=1&stops=9999", "routes=99&stops=0001", "routes=1&stops="]
+    "query",
+    [
+        "routes=1&stops=9999",
+        "routes=99&stops=0001",
+        "routes=1&stops=",
+        "routes=1&stops=%00",
+        "routes=1,2&stops=0001",
+    ],
 )
 def test_a_typo_is_an_error_not_an_all_clear(
     api_client: TestClient, with_token: None, query: str
@@ -114,6 +124,7 @@ def test_public_queries_are_scoped_to_ttc(api_client: TestClient, path: str, nee
 
 
 def _bus(**over: Any) -> dict[str, Any]:
+    """A bus due in 10 min whose trip started 20 min ago, live in the latest poll."""
     row = {
         "route_id": "1",
         "trip_id": "t",
@@ -122,39 +133,54 @@ def _bus(**over: Any) -> dict[str, Any]:
         "stop_id": "0001",
         "scheduled": NOW + timedelta(minutes=10),
         "trip_starts": NOW - timedelta(minutes=20),
-        "predicted": None,
-        "skipped": False,
         "cancelled": False,
+        "skipped": False,
+        "live_at": NOW - timedelta(seconds=30),
         "in_latest": True,
-        "seen_recently": True,
+        "predicted": NOW + timedelta(minutes=10),
         "peak_delay_s": None,
     }
     return row | over
 
 
-def _late(minutes: float) -> datetime:
-    return NOW + timedelta(minutes=10 + minutes)
+def _at(minutes: float) -> datetime:
+    return NOW + timedelta(minutes=minutes)
+
+
+# Last seen 6 minutes ago, i.e. gone from the feed for longer than a glitch.
+GONE = {"in_latest": False, "live_at": _at(-6)}
+NEVER_SEEN = {"in_latest": False, "live_at": None, "predicted": None}
 
 
 @pytest.mark.parametrize(
     ("over", "expected"),
     [
-        ({"predicted": _late(1)}, "live"),
-        ({"predicted": _late(12), "peak_delay_s": 720}, "delay"),
-        ({"predicted": _late(9), "peak_delay_s": 660}, "delay"),  # hovering: stays reported
-        ({"predicted": _late(7), "peak_delay_s": 660}, "live"),  # recovered
-        ({"predicted": _late(-4)}, "early"),
+        ({"predicted": _at(11)}, "live"),
+        ({"predicted": _at(22), "peak_delay_s": 720}, "delay"),
+        ({"predicted": _at(19), "peak_delay_s": 660}, "delay"),  # hovering: stays reported
+        ({"predicted": _at(17), "peak_delay_s": 660}, "live"),  # recovered
+        ({"predicted": _at(6)}, "early"),
+        ({"predicted": _at(16), "scheduled": _at(20)}, "live"),  # early, but too far out to say
         ({"cancelled": True}, "cancelled"),
-        ({"skipped": True}, "skipped"),
-        ({}, None),  # in the feed, but already past this stop
+        ({"skipped": True, "predicted": None}, "skipped"),
+        ({"predicted": None}, None),  # tracked, but this stop is behind it
+        ({"predicted": _at(-2)}, None),
         ({"in_latest": False}, "scheduled"),  # one missed poll is not a missing bus
-        ({"in_latest": False, "seen_recently": False}, "not_tracking"),
-        (
-            {"in_latest": False, "seen_recently": False, "trip_starts": NOW + timedelta(minutes=2)},
-            "scheduled",  # hasn't started, so not expected in the feed yet
-        ),
-        ({"scheduled": NOW - timedelta(minutes=5), "in_latest": False}, None),
-        ({"scheduled": NOW - timedelta(minutes=5), "predicted": _late(-8)}, "live"),
+        (GONE, "not_tracking"),
+        (NEVER_SEEN, "not_tracking"),
+        (NEVER_SEEN | {"trip_starts": _at(2)}, "scheduled"),  # hasn't started yet
+        # Late, then something worse. By the timetable these buses are long gone, and
+        # someone is at the stop waiting for them.
+        (GONE | {"scheduled": _at(-5), "predicted": _at(10)}, "not_tracking"),
+        ({"scheduled": _at(-5), "predicted": _at(10), "cancelled": True}, "cancelled"),
+        (NEVER_SEEN | {"scheduled": _at(-5), "cancelled": True}, "cancelled"),
+        ({"scheduled": _at(-5), "predicted": None, "skipped": True}, "skipped"),
+        # First stop of the trip: can only be missed after it was due.
+        (NEVER_SEEN | {"scheduled": _at(-4), "trip_starts": _at(-4)}, "not_tracking"),
+        (NEVER_SEEN | {"scheduled": _at(-11)}, None),
+        # It passed the stop and then finished its trip: not a missing bus.
+        (GONE | {"scheduled": _at(-7), "predicted": _at(-6)}, None),
+        (GONE | {"scheduled": _at(-7), "predicted": None}, None),
     ],
 )
 def test_classify(over: dict[str, Any], expected: str | None) -> None:
@@ -162,9 +188,14 @@ def test_classify(over: dict[str, Any], expected: str | None) -> None:
     assert (got and got["status"]) == expected
 
 
+def test_early_can_be_turned_off() -> None:
+    got = mc.classify(_bus(predicted=_at(4)), NOW, min_delay=10, min_early=0)
+    assert got and got["status"] == "live"
+
+
 def test_delay_item_changes_only_when_it_gets_worse() -> None:
     def item_id(now_late: float, peak: float) -> str:
-        d = mc.classify(_bus(predicted=_late(now_late), peak_delay_s=peak * 60), NOW, 10)
+        d = mc.classify(_bus(predicted=_at(10 + now_late), peak_delay_s=peak * 60), NOW, 10)
         assert d
         item = mc.departure_item(d)
         assert item
@@ -175,15 +206,38 @@ def test_delay_item_changes_only_when_it_gets_worse() -> None:
     assert item_id(16, 21) == item_id(21, 21)  # easing off is not news
 
 
-def test_closed_stop_is_one_item_per_day_not_one_per_bus() -> None:
-    ids = set()
-    for trip in ("a", "b"):
-        d = mc.classify(_bus(trip_id=trip, skipped=True), NOW, 10)
+def test_skips_are_per_bus_unless_every_bus_skips() -> None:
+    def bus(trip: str, minutes: int, skipped: bool) -> dict[str, Any]:
+        predicted = None if skipped else _at(minutes)
+        d = mc.classify(
+            _bus(trip_id=trip, scheduled=_at(minutes), skipped=skipped, predicted=predicted),
+            NOW,
+            10,
+        )
         assert d
-        item = mc.departure_item(d)
-        assert item
-        ids.add(item["id"])
-    assert len(ids) == 1
+        return d
+
+    one = mc.departure_items([bus("a", 5, True), bus("b", 20, False)])
+    assert len(one) == 1 and "bus 1 E Somewhere: will NOT stop" in one[0]["text"]
+    every = mc.departure_items([bus("a", 5, True), bus("b", 20, True)])
+    assert [i["text"] for i in every] == ["No route 1 buses are stopping at 0001 right now"]
+    later = mc.departure_items([bus("b", 20, True), bus("c", 35, True)])
+    assert later[0]["id"] == every[0]["id"]  # once a day, not once per bus
+
+
+def test_reworded_alert_is_a_new_item() -> None:
+    def ids(text: str) -> list[str]:
+        row = {
+            "alert_id": "9",
+            "header_text": "1 Somewhere",
+            "description_text": text,
+            "first_seen_at": NOW,
+        }
+        query = mc.TripQuery(routes=["1"], stops=["0001"])
+        return [a["id"] for a in mc.alerts(lambda *_: [row], query)]
+
+    assert ids("Minor detour") == ids("Minor detour")
+    assert ids("Minor detour") != ids("No service")
 
 
 def test_alert_text_uses_the_description() -> None:

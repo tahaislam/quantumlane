@@ -24,12 +24,24 @@ def parse_feed(payload: bytes) -> gtfs_realtime_pb2.FeedMessage:
     return feed
 
 
+def _utc(epoch: int) -> datetime | None:
+    """
+    POSIX seconds -> UTC datetime; None if unset (0), negative, or not a real date.
+
+    A single garbage value (milliseconds, 2^63) must cost one field, not the whole poll.
+    """
+    try:
+        return datetime.fromtimestamp(epoch, tz=UTC) if epoch > 0 else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def feed_timestamp(feed: gtfs_realtime_pb2.FeedMessage) -> datetime:
     """Extract the feed's header timestamp as a UTC datetime."""
     if not feed.header.HasField("timestamp"):
         # Some agencies don't populate header timestamp. Fall back to now.
         return datetime.now(UTC)
-    return datetime.fromtimestamp(feed.header.timestamp, tz=UTC)
+    return _utc(feed.header.timestamp) or datetime.now(UTC)
 
 
 def payload_hash(payload: bytes) -> str:
@@ -48,9 +60,7 @@ def _event_time(stu: Any, field: str) -> datetime | None:
     if not stu.HasField(field):
         return None
     event = getattr(stu, field)
-    if not event.HasField("time") or event.time <= 0:
-        return None
-    return datetime.fromtimestamp(event.time, tz=UTC)
+    return _utc(event.time) if event.HasField("time") else None
 
 
 def _event_delay(stu: Any, field: str, derive: bool = False) -> int | None:
@@ -150,8 +160,7 @@ def trip_update_rows(
     *,
     agency_id: str,
     received_at: datetime,
-    keep_stopless_cancellations: bool = False,
-    derive_delay: bool = False,
+    extended: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Convert TripUpdate entities to row dicts. One row per StopTimeUpdate
@@ -168,22 +177,28 @@ def trip_update_rows(
     Unknown enum values (a future addition to the spec) are left unset by protobuf
     and therefore stored as NULL rather than failing the poll.
 
-    A cancelled trip normally carries no StopTimeUpdates at all, so one-row-per-stop
-    silently drops it. keep_stopless_cancellations=True emits a single row for it with
-    stop_sequence = WHOLE_TRIP_SEQUENCE. Off by default so TTC rows are unchanged, as is
-    derive_delay (see _event_delay).
+    extended=True adds what MiWay's feed needs. Off by default so TTC rows are unchanged:
+        - A cancelled trip normally carries no StopTimeUpdates at all, so one-row-per-stop
+          silently drops it. It gets a single row with stop_sequence = WHOLE_TRIP_SEQUENCE.
+        - vehicle_id is stored. MiWay lists trips with no bus assigned, their predictions
+          copied from the schedule: NULL is the only sign that they are not "on time".
+        - Delays are derived from scheduled_time, but only when a vehicle is assigned.
+        - MiWay sometimes publishes a trip twice, with and without its vehicle. The copy
+          with the vehicle wins, whatever the order.
     """
     fts = feed_timestamp(feed)
     rows: list[dict[str, Any]] = []
     payload_hash_str = payload_hash(feed.SerializeToString())
 
-    for entity in feed.entity:
-        if not entity.HasField("trip_update"):
-            continue
-        tu = entity.trip_update
+    updates = [e.trip_update for e in feed.entity if e.HasField("trip_update")]
+    if extended:
+        updates = _one_per_trip(updates)
+
+    for tu in updates:
         trip = tu.trip
+        vehicle_id = tu.vehicle.id or None if extended else None
         if (
-            keep_stopless_cancellations
+            extended
             and not tu.stop_time_update
             and trip.schedule_relationship in _NOT_RUNNING
             and trip.trip_id
@@ -207,6 +222,7 @@ def trip_update_rows(
                     "departure_time": None,
                     "departure_delay_s": None,
                     "stop_schedule_relationship": None,
+                    "vehicle_id": vehicle_id,
                     "raw_payload_hash": payload_hash_str,
                 }
             )
@@ -231,16 +247,27 @@ def trip_update_rows(
                     "stop_sequence": stu.stop_sequence if stu.HasField("stop_sequence") else None,
                     "stop_id": stu.stop_id if stu.HasField("stop_id") else None,
                     "arrival_time": _event_time(stu, "arrival"),
-                    "arrival_delay_s": _event_delay(stu, "arrival", derive_delay),
+                    "arrival_delay_s": _event_delay(stu, "arrival", vehicle_id is not None),
                     "departure_time": _event_time(stu, "departure"),
-                    "departure_delay_s": _event_delay(stu, "departure", derive_delay),
+                    "departure_delay_s": _event_delay(stu, "departure", vehicle_id is not None),
                     "stop_schedule_relationship": (
                         stu.schedule_relationship if stu.HasField("schedule_relationship") else None
                     ),
+                    "vehicle_id": vehicle_id,
                     "raw_payload_hash": payload_hash_str,
                 }
             )
     return rows
+
+
+def _one_per_trip(updates: list[Any]) -> list[Any]:
+    """Keep one TripUpdate per (trip_id, start_date), preferring one with a vehicle."""
+    best: dict[tuple[str, str], Any] = {}
+    for tu in updates:
+        key = (tu.trip.trip_id, tu.trip.start_date)
+        if key not in best or (tu.vehicle.id and not best[key].vehicle.id):
+            best[key] = tu
+    return list(best.values())
 
 
 def service_alert_rows(
@@ -277,9 +304,9 @@ def service_alert_rows(
         if a.active_period:
             ap = a.active_period[0]
             if ap.HasField("start"):
-                active_start = datetime.fromtimestamp(ap.start, tz=UTC)
+                active_start = _utc(ap.start)
             if ap.HasField("end"):
-                active_end = datetime.fromtimestamp(ap.end, tz=UTC)
+                active_end = _utc(ap.end)
 
         rows.append(
             {
@@ -347,8 +374,8 @@ def _translated_text(translated: Any) -> str | None:
         return None
     for t in translated.translation:
         if t.language and t.language.lower().startswith("en"):
-            return t.text
-    return translated.translation[0].text
+            return _clean(t.text)
+    return _clean(translated.translation[0].text)
 
 
 def _parse_yyyymmdd(s: str) -> Any:
@@ -359,3 +386,8 @@ def _parse_yyyymmdd(s: str) -> Any:
         return date(int(s[0:4]), int(s[4:6]), int(s[6:8]))
     except (ValueError, IndexError):
         return None
+
+
+def _clean(text: str) -> str:
+    """Postgres TEXT can't hold NUL; one in an alert would fail the whole insert."""
+    return text.replace("\x00", "")
