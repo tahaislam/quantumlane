@@ -124,11 +124,23 @@ def vehicle_position_rows(
     return rows
 
 
+# Trip-level relationships that mean "this trip is not running".
+_NOT_RUNNING = (
+    gtfs_realtime_pb2.TripDescriptor.CANCELED,
+    gtfs_realtime_pb2.TripDescriptor.DELETED,
+)
+
+# stop_sequence for a whole-trip cancellation that lists no stops. GTFS sequences are
+# non-negative, so it can't collide; the column is part of the PK and can't be NULL.
+WHOLE_TRIP_SEQUENCE = -1
+
+
 def trip_update_rows(
     feed: gtfs_realtime_pb2.FeedMessage,
     *,
     agency_id: str,
     received_at: datetime,
+    keep_stopless_cancellations: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Convert TripUpdate entities to row dicts. One row per StopTimeUpdate
@@ -144,6 +156,10 @@ def trip_update_rows(
           block at all. Times and delays are NULL for those rows — never epoch zero.
     Unknown enum values (a future addition to the spec) are left unset by protobuf
     and therefore stored as NULL rather than failing the poll.
+
+    A cancelled trip normally carries no StopTimeUpdates at all, so one-row-per-stop
+    silently drops it. keep_stopless_cancellations=True emits a single row for it with
+    stop_sequence = WHOLE_TRIP_SEQUENCE. Off by default so TTC rows are unchanged.
     """
     fts = feed_timestamp(feed)
     rows: list[dict[str, Any]] = []
@@ -154,6 +170,35 @@ def trip_update_rows(
             continue
         tu = entity.trip_update
         trip = tu.trip
+        if (
+            keep_stopless_cancellations
+            and not tu.stop_time_update
+            and trip.schedule_relationship in _NOT_RUNNING
+            and trip.trip_id
+        ):
+            rows.append(
+                {
+                    "received_at": received_at,
+                    "feed_timestamp": fts,
+                    "agency_id": agency_id,
+                    "trip_id": trip.trip_id,
+                    "route_id": trip.route_id if trip.HasField("route_id") else None,
+                    "direction_id": trip.direction_id if trip.HasField("direction_id") else None,
+                    "start_date": _parse_yyyymmdd(trip.start_date)
+                    if trip.HasField("start_date")
+                    else None,
+                    "schedule_relationship": trip.schedule_relationship,
+                    "stop_sequence": WHOLE_TRIP_SEQUENCE,
+                    "stop_id": None,
+                    "arrival_time": None,
+                    "arrival_delay_s": None,
+                    "departure_time": None,
+                    "departure_delay_s": None,
+                    "stop_schedule_relationship": None,
+                    "raw_payload_hash": payload_hash_str,
+                }
+            )
+            continue
         for stu in tu.stop_time_update:
             rows.append(
                 {
@@ -177,6 +222,9 @@ def trip_update_rows(
                     "arrival_delay_s": _event_delay(stu, "arrival"),
                     "departure_time": _event_time(stu, "departure"),
                     "departure_delay_s": _event_delay(stu, "departure"),
+                    "stop_schedule_relationship": (
+                        stu.schedule_relationship if stu.HasField("schedule_relationship") else None
+                    ),
                     "raw_payload_hash": payload_hash_str,
                 }
             )

@@ -36,6 +36,25 @@ from quantumlane_ingestion.resources import GTFSRTResource, PostgresResource
 log = structlog.get_logger(__name__)
 
 
+def _is_frozen(context: Any, feed: Any, feed_key: str, max_age_s: int | None) -> bool:
+    """
+    True when the upstream keeps serving an old snapshot (header timestamp too old).
+
+    A frozen feed answers 200 with valid protobuf, so polls "succeed" while the data is
+    dead. Callers that pass max_feed_age_s skip such a poll without recording a field
+    signature, which is what downstream liveness checks read. Not an exception: failing
+    and retrying every minute would not thaw the feed.
+    """
+    if max_age_s is None or not feed.header.HasField("timestamp"):
+        return False
+    age = int(datetime.now(UTC).timestamp()) - feed.header.timestamp
+    if age <= max_age_s:
+        return False
+    context.log.warning(f"{feed_key}: upstream feed is frozen ({age}s old); poll ignored.")
+    context.add_output_metadata({"skipped": "frozen_feed", "feed_age_s": age})
+    return True
+
+
 def record_failure(
     pg: PostgresResource,
     feed_key: str,
@@ -90,12 +109,16 @@ def run_vehicle_positions(
     agency_id: str,
     url: str,
     secret_params: dict[str, str] | None = None,
+    fetch_options: dict[str, Any] | None = None,
+    max_feed_age_s: int | None = None,
 ) -> None:
     feed_key = f"{agency_id}.vehicle_positions"
     payload: bytes | None = None
     try:
-        payload = gtfs_rt.fetch_protobuf(url, secret_params=secret_params)
+        payload = gtfs_rt.fetch_protobuf(url, secret_params=secret_params, **(fetch_options or {}))
         feed = parse_feed(payload)
+        if _is_frozen(context, feed, feed_key, max_feed_age_s):
+            return
         received_at = datetime.now(UTC)
         rows = vehicle_position_rows(feed, agency_id=agency_id, received_at=received_at)
 
@@ -167,23 +190,42 @@ def run_trip_updates(
     agency_id: str,
     url: str,
     secret_params: dict[str, str] | None = None,
+    fetch_options: dict[str, Any] | None = None,
+    max_feed_age_s: int | None = None,
+    route_ids: frozenset[str] | None = None,
+    keep_stopless_cancellations: bool = False,
 ) -> None:
+    """
+    route_ids: store only these routes' rows (None = all). Trip updates are by far the
+    largest table, so a feed that is only needed for a few routes should say so. A poll
+    with entities but none on those routes is still a successful poll.
+    """
     feed_key = f"{agency_id}.trip_updates"
     payload: bytes | None = None
     try:
-        payload = gtfs_rt.fetch_protobuf(url, secret_params=secret_params)
+        payload = gtfs_rt.fetch_protobuf(url, secret_params=secret_params, **(fetch_options or {}))
         feed = parse_feed(payload)
+        if _is_frozen(context, feed, feed_key, max_feed_age_s):
+            return
         received_at = datetime.now(UTC)
-        rows = trip_update_rows(feed, agency_id=agency_id, received_at=received_at)
+        rows = trip_update_rows(
+            feed,
+            agency_id=agency_id,
+            received_at=received_at,
+            keep_stopless_cancellations=keep_stopless_cancellations,
+        )
+        if route_ids is not None:
+            rows = [r for r in rows if r["route_id"] in route_ids]
 
-        if not rows:
+        if not rows and (route_ids is None or not feed.entity):
             context.log.warning("Feed parsed successfully but contained zero trip updates.")
             context.add_output_metadata({"rows_inserted": 0, "feed_entities": len(feed.entity)})
             return
 
-        with postgres.connection() as conn:
-            _bulk_insert_trip_updates(conn, rows)
-            conn.commit()
+        if rows:
+            with postgres.connection() as conn:
+                _bulk_insert_trip_updates(conn, rows)
+                conn.commit()
 
         sig_hash, sig_fields = field_signature(feed)
         record_field_signature(postgres, feed_key, sig_hash, sig_fields)
@@ -205,12 +247,14 @@ def _bulk_insert_trip_updates(conn: psycopg.Connection, rows: list[dict[str, Any
         INSERT INTO realtime.trip_updates (
             received_at, feed_timestamp, agency_id, trip_id, route_id, direction_id,
             start_date, schedule_relationship, stop_sequence, stop_id,
-            arrival_time, arrival_delay_s, departure_time, departure_delay_s, raw_payload_hash
+            arrival_time, arrival_delay_s, departure_time, departure_delay_s,
+            stop_schedule_relationship, raw_payload_hash
         ) VALUES (
             %(received_at)s, %(feed_timestamp)s, %(agency_id)s, %(trip_id)s,
             %(route_id)s, %(direction_id)s, %(start_date)s, %(schedule_relationship)s,
             %(stop_sequence)s, %(stop_id)s, %(arrival_time)s, %(arrival_delay_s)s,
-            %(departure_time)s, %(departure_delay_s)s, %(raw_payload_hash)s
+            %(departure_time)s, %(departure_delay_s)s,
+            %(stop_schedule_relationship)s, %(raw_payload_hash)s
         )
         ON CONFLICT DO NOTHING
     """
@@ -231,12 +275,16 @@ def run_service_alerts(
     agency_id: str,
     url: str,
     secret_params: dict[str, str] | None = None,
+    fetch_options: dict[str, Any] | None = None,
+    max_feed_age_s: int | None = None,
 ) -> None:
     feed_key = f"{agency_id}.service_alerts"
     payload: bytes | None = None
     try:
-        payload = gtfs_rt.fetch_protobuf(url, secret_params=secret_params)
+        payload = gtfs_rt.fetch_protobuf(url, secret_params=secret_params, **(fetch_options or {}))
         feed = parse_feed(payload)
+        if _is_frozen(context, feed, feed_key, max_feed_age_s):
+            return
         received_at = datetime.now(UTC)
         rows = service_alert_rows(feed, agency_id=agency_id, received_at=received_at)
 

@@ -59,6 +59,32 @@ class Settings(BaseSettings):
         description="TTC static GTFS zip URL.",
     )
 
+    # --- MiWay (Mississauga) ---
+    # Open feeds, no key. Listed on https://www.mississauga.ca/miway-transit/developer-download/
+    miway_routes: str = Field(
+        default="",
+        description=(
+            "Turns MiWay on. Comma-separated route ids whose trip updates are stored, e.g. "
+            "'1,2'; 'all' stores every route (~3-5 GB/day). Empty = MiWay is not polled."
+        ),
+    )
+    miway_vehicle_positions_url: str = Field(
+        default="https://www.miapp.ca/gtfs_rt/Vehicle/VehiclePositions.pb",
+        description="MiWay VehiclePositions feed URL.",
+    )
+    miway_trip_updates_url: str = Field(
+        default="https://www.miapp.ca/gtfs_rt/TripUpdate/TripUpdates.pb",
+        description="MiWay TripUpdates feed URL.",
+    )
+    miway_service_alerts_url: str = Field(
+        default="https://www.miapp.ca/gtfs_rt/Alerts/Alerts.pb",
+        description="MiWay ServiceAlerts feed URL.",
+    )
+    miway_static_gtfs_url: str = Field(
+        default="https://www.miapp.ca/GTFS/google_transit.zip",
+        description="MiWay static GTFS zip URL.",
+    )
+
     # --- HTTP ---
     http_timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
     http_user_agent: str = Field(
@@ -96,6 +122,16 @@ class Settings(BaseSettings):
     # --- Operational ---
     environment: str = Field(default="development", pattern="^(development|staging|production)$")
     log_level: str = Field(default="INFO", pattern="^(DEBUG|INFO|WARNING|ERROR)$")
+
+    @property
+    def miway_enabled(self) -> bool:
+        return bool(self.miway_route_ids is None or self.miway_route_ids)
+
+    @property
+    def miway_route_ids(self) -> frozenset[str] | None:
+        """Routes whose trip updates are stored; None = all of them."""
+        ids = frozenset(r.strip().upper() for r in self.miway_routes.split(",") if r.strip())
+        return None if "ALL" in ids else ids
 
 
 _settings: Settings | None = None

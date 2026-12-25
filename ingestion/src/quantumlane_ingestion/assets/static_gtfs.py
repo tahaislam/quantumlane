@@ -47,7 +47,7 @@ LOAD_SHAPES = False
 # Feeds that have partitions (created by migrations). feed_id is interpolated into
 # partition names below, so it must come from this allow-list, never from input.
 # Adding a feed = a migration creating its partitions + an entry here.
-KNOWN_FEEDS = frozenset({"ttc", "go"})
+KNOWN_FEEDS = frozenset({"ttc", "go", "miway"})
 
 STATIC_TABLES = [
     "stop_times",
