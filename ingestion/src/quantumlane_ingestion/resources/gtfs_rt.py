@@ -25,6 +25,9 @@ from quantumlane_ingestion.settings import DEFAULT_USER_AGENT
 log = structlog.get_logger(__name__)
 
 
+QUICK_TIMEOUT_SECONDS = 8.0
+
+
 class FeedFetchError(RuntimeError):
     """A feed fetch failed. Its message has had every secret value scrubbed out."""
 
@@ -67,7 +70,14 @@ class GTFSRTResource(ConfigurableResource):
             self._client.close()
             self._client = None
 
-    def fetch_protobuf(self, url: str, secret_params: dict[str, str] | None = None) -> bytes:
+    def fetch_protobuf(
+        self,
+        url: str,
+        secret_params: dict[str, str] | None = None,
+        *,
+        quick: bool = False,
+        accept: str | None = None,
+    ) -> bytes:
         """
         Fetch a GTFS-RT feed and return the raw protobuf bytes.
         Retries on transient errors. Raises on permanent failures.
@@ -79,19 +89,31 @@ class GTFSRTResource(ConfigurableResource):
         error text (which embeds the full request URL) would carry the key into
         ops.ingestion_failures and Dagster's event log. `from None` drops the
         original exception from the traceback chain for the same reason.
+
+        quick: one attempt with a short timeout, for feeds that share a per-minute run
+        with a more important one. The next poll is the retry; a slow upstream must not
+        hold a run slot for minutes.
+
+        accept: override the client's Accept header, for servers that label protobuf
+        differently and enforce content negotiation.
         """
         if self._client is None:
             raise RuntimeError("HTTP client not initialized.")
 
         @retry(
-            stop=stop_after_attempt(self.max_retries),
+            stop=stop_after_attempt(1 if quick else self.max_retries),
             wait=wait_exponential(multiplier=1, min=1, max=10),
             retry=retry_if_exception(_is_transient),
             reraise=True,
         )
         def _do() -> bytes:
             assert self._client is not None
-            response = self._client.get(url, params=secret_params)
+            response = self._client.get(
+                url,
+                params=secret_params,
+                timeout=QUICK_TIMEOUT_SECONDS if quick else self.timeout_seconds,
+                headers={"Accept": accept} if accept else None,
+            )
             response.raise_for_status()
             content_type = response.headers.get("content-type", "")
             # TTC sometimes returns application/octet-stream; both are fine. Reject HTML — usually an error page.

@@ -384,17 +384,17 @@ def daily_parquet_export(
                 with conn.cursor(name=f"export_{table}_{target_day:%Y%m%d}") as cur:
                     cur.itersize = EXPORT_CHUNK_ROWS
                     cur.execute(query, (day_start, day_end))
-                    cols = [d.name for d in cur.description]
+                    schema = _arrow_schema(cur.description)
 
                     batch: list[tuple] = []
                     for row in cur:
                         batch.append(row)
                         if len(batch) >= EXPORT_CHUNK_ROWS:
-                            writer, n = _write_batch(writer, local_path, cols, batch)
+                            writer, n = _write_batch(writer, local_path, schema, batch)
                             total_rows += n
                             batch = []
                     if batch:
-                        writer, n = _write_batch(writer, local_path, cols, batch)
+                        writer, n = _write_batch(writer, local_path, schema, batch)
                         total_rows += n
 
                 if writer is None:
@@ -433,13 +433,39 @@ def daily_parquet_export(
     )
 
 
-def _write_batch(writer, local_path: str, cols: list[str], batch: list[tuple]):
+# Postgres type OID -> Arrow type. These are the types Arrow inferred from the Python
+# values before the schema was explicit, so files stay compatible with older days.
+# Anything else (geography arrives as hex text) is a string.
+_ARROW_TYPES = {
+    20: pa.int64(),  # int8
+    21: pa.int64(),  # int2
+    23: pa.int64(),  # int4
+    700: pa.float64(),  # float4
+    701: pa.float64(),  # float8
+    1082: pa.date32(),  # date
+    1184: pa.timestamp("us", tz="UTC"),  # timestamptz
+}
+
+
+def _arrow_schema(description) -> pa.Schema:
+    """
+    Column types from the query, not from the data. Inferring from the first batch types
+    a column that happens to be all-NULL there as `null`, and the export then fails on
+    the first later batch with a real value: a column added mid-day, or one that only a
+    second agency populates.
+    """
+    return pa.schema([(d.name, _ARROW_TYPES.get(d.type_code, pa.string())) for d in description])
+
+
+def _write_batch(writer, local_path: str, schema: pa.Schema, batch: list[tuple]):
     """Append a batch of rows to the open ParquetWriter, opening it on first use.
 
-    Returns (writer, rows_written). The first batch defines the schema.
+    Returns (writer, rows_written).
     """
-    arrow_batch = pa.Table.from_pylist([dict(zip(cols, r, strict=True)) for r in batch])
+    arrow_batch = pa.Table.from_pylist(
+        [dict(zip(schema.names, r, strict=True)) for r in batch], schema=schema
+    )
     if writer is None:
-        writer = pq.ParquetWriter(local_path, arrow_batch.schema, compression="zstd")
+        writer = pq.ParquetWriter(local_path, schema, compression="zstd")
     writer.write_table(arrow_batch)
     return writer, len(batch)
