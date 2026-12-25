@@ -24,6 +24,11 @@ BEGIN;
 
 SET LOCAL lock_timeout = '30s';
 
+-- Take both parents up front, as readers and writers do (parent, then child). Locking a
+-- child first and its parent later, at DROP, deadlocks with live inserts and exports.
+-- Same table order as the Parquet export.
+LOCK TABLE realtime.trip_updates, realtime.vehicle_positions IN ACCESS EXCLUSIVE MODE;
+
 CREATE FUNCTION ops.ensure_realtime_day(base TEXT, day DATE) RETURNS BOOLEAN
 LANGUAGE plpgsql
 AS $$
@@ -65,8 +70,8 @@ BEGIN
 END;
 $$;
 
--- Rebuild empty days from today on. The lock comes before the emptiness check, so a row
--- can't arrive in between.
+-- Rebuild empty days from today on. The parents are locked, so no row can arrive between
+-- the emptiness check and the drop.
 DO $$
 DECLARE
     base TEXT;
@@ -83,7 +88,6 @@ BEGIN
         LOOP
             day := to_date(right(part, 8), 'YYYYMMDD');
             CONTINUE WHEN day < (NOW() AT TIME ZONE 'UTC')::date;
-            EXECUTE format('LOCK TABLE realtime.%I IN ACCESS EXCLUSIVE MODE', part);
             EXECUTE format('SELECT EXISTS (SELECT 1 FROM realtime.%I)', part) INTO used;
             CONTINUE WHEN used;
             EXECUTE format('DROP TABLE realtime.%I', part);

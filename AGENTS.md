@@ -135,12 +135,15 @@ different costume.
 - **MiWay's hot retention is shorter** (`QL_MIWAY_HOT_DAYS`, default 1 completed day). An
   agency slice may be dropped before the 3-day cap **only** when `ops.cold_exports` holds a
   row with exactly its row count; that row is written only after the upload was read back.
-  Don't weaken this check. The 3-day cap still applies to everything, archived or not.
+  Don't weaken this check. The 3-day cap still applies to everything, archived or not, but
+  dropping an unarchived agency-day fails the maintenance run so that someone sees it.
 - **S3 layout:** TTC keeps `<table>/dt=…`; every other agency is under `<agency>/<table>/dt=…`.
   Don't merge them: ids overlap, and existing TTC readers don't filter by agency.
 - **MiWay shares TTC's every-minute run** (`ttc_realtime_30s_job`), as one asset with one
   quick attempt per feed. Don't give it its own per-minute schedule or retries:
   `max_concurrent_runs: 3` can't absorb them and TTC would starve.
+- **MiWay rows without `vehicle_id` are not live.** They are trips with no bus yet, with
+  predictions copied from the schedule. Never read them as "on time".
 - **Poll liveness = `ops.feed_field_signatures.last_seen_at`.** For MiWay it advances only
   on a successful poll of a feed that isn't frozen. Don't derive liveness from row age:
   "no rows for this route" is normal at night.

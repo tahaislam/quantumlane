@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -36,7 +37,13 @@ FRESHNESS_THRESHOLDS = {
     "ttc.service_alerts": (600, 1800, 3600),
 }
 
+# Hard cap on every agency's hot data, in completed UTC days besides today.
+HOT_DAYS_MAX = 3
+ARCHIVED_AGENCIES = ("ttc", "miway")
 REALTIME_PARENTS = ("realtime.vehicle_positions", "realtime.trip_updates")
+
+TRIM_ATTEMPTS = 5
+TRIM_RETRY_SECONDS = 30
 
 # Cold-tier export config: which realtime tables get archived, and the timestamp
 # column each is range-partitioned / ordered on.
@@ -213,26 +220,73 @@ def daily_partition_maintenance(
                         created.append(_partition_name(parent, day))
 
             # Drop partitions whose data is > 3 days old (was: detach-only, which leaked orphans)
-            cutoff = today - timedelta(days=3)
+            cutoff = today - timedelta(days=HOT_DAYS_MAX)
+            lost = _unarchived_before(cur, cutoff)
             dropped = []
             for parent in REALTIME_PARENTS:
                 dropped.extend(_drop_old_partitions(cur, parent, cutoff))
         conn.commit()
 
     # After the commit above: a problem here must never undo or block the hard cap.
-    trimmed, held = _trim_archived(
-        context, postgres, "miway", today - timedelta(days=get_settings().miway_hot_days)
-    )
+    hot_days = min(max(get_settings().miway_hot_days, 0), HOT_DAYS_MAX)
+    trimmed, held = _trim_archived(context, postgres, "miway", today - timedelta(days=hot_days))
     context.add_output_metadata(
         {
             "agency_days_trimmed": MetadataValue.text(", ".join(trimmed) or "none"),
             "agency_days_held": MetadataValue.text(", ".join(held) or "none"),
+            "dropped_unarchived": MetadataValue.text(", ".join(lost) or "none"),
             "partitions_created": MetadataValue.int(len(created)),
             "partitions_dropped": MetadataValue.int(len(dropped)),
             "created_names": MetadataValue.text(", ".join(created) if created else "none"),
             "dropped_names": MetadataValue.text(", ".join(dropped) if dropped else "none"),
         }
     )
+    if lost:
+        # The drop itself is right (disk first) and is committed. Failing the run is how the
+        # loss gets seen: a log line in a green run is not.
+        raise RuntimeError(f"Dropped at the {HOT_DAYS_MAX}-day cap without an archive: {lost}")
+
+
+def _unarchived_before(cur: Any, cutoff: date) -> list[str]:
+    """
+    Agency-days about to hit the hard cap with rows but no ops.cold_exports record.
+
+    Only days since the ledger began count, so the first days after migration 0009 and a
+    dev box without S3 (empty ledger) don't raise false alarms.
+    """
+    cur.execute("SELECT MIN(day) FROM ops.cold_exports")
+    ledger_start = cur.fetchone()[0]
+    if ledger_start is None:
+        return []
+    lost = []
+    for parent in REALTIME_PARENTS:
+        schema, base = parent.split(".")
+        cur.execute(
+            """
+            SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %s AND c.relkind IN ('r', 'p') AND c.relispartition
+              AND c.relname ~ %s
+            ORDER BY 1
+            """,
+            (schema, f"^{base}_p[0-9]{{8}}$"),
+        )
+        for (name,) in cur.fetchall():
+            day = datetime.strptime(name[-8:], "%Y%m%d").date()
+            if not ledger_start <= day < cutoff:
+                continue
+            for agency in ARCHIVED_AGENCIES:
+                cur.execute(
+                    f"""
+                    SELECT EXISTS (SELECT 1 FROM {schema}.{name} WHERE agency_id = %(a)s)
+                       AND NOT EXISTS (SELECT 1 FROM ops.cold_exports
+                                       WHERE table_name = %(t)s AND agency_id = %(a)s
+                                         AND day = %(d)s)
+                    """,
+                    {"a": agency, "t": base, "d": day},
+                )
+                if cur.fetchone()[0]:
+                    lost.append(f"{agency}/{base}/{day}")
+    return lost
 
 
 def _partition_name(parent: str, day: date) -> str:
@@ -251,8 +305,8 @@ def _trim_archived(
     Postgres. The ledger row is only written after the upload was read back. A slice that
     can't be proven archived is held, and falls to the 3-day cap like everything else.
 
-    Each slice gets its own transaction and a short lock_timeout, so a busy table costs
-    one day's delay instead of blocking ingestion or the other slices.
+    Each slice gets its own transaction and a short lock_timeout, retried a few times, so
+    a long reader can't block ingestion or the other slices.
     Returns (dropped, held) names.
     """
     dropped: list[str] = []
@@ -271,31 +325,47 @@ def _trim_archived(
             day = datetime.strptime(name.split("_p")[-1][:8], "%Y%m%d").date()
             if day >= cutoff:
                 continue
-            try:
-                with postgres.connection() as conn, conn.cursor() as cur:
-                    cur.execute("SET LOCAL lock_timeout = '10s'")
-                    cur.execute(f"SELECT COUNT(*) FROM {schema}.{name}")
-                    rows = cur.fetchone()[0]
-                    cur.execute(
-                        "SELECT row_count FROM ops.cold_exports "
-                        "WHERE table_name = %s AND agency_id = %s AND day = %s",
-                        (base, agency, day),
-                    )
-                    archived = cur.fetchone()
-                    if rows and (archived is None or archived[0] != rows):
-                        context.log.warning(
-                            f"{name}: {rows:,} rows in Postgres, archive has "
-                            f"{archived[0] if archived else 'no record'}. Keeping it."
-                        )
-                        held.append(name)
-                        continue
-                    cur.execute(f"DROP TABLE {schema}.{name}")
-                    conn.commit()
-                dropped.append(name)
-            except psycopg.Error as exc:
-                context.log.warning(f"{name}: not trimmed, will retry tomorrow: {exc}")
+            for attempt in range(TRIM_ATTEMPTS):
+                try:
+                    problem = _trim_slice(postgres, schema, name, base, agency, day)
+                    break
+                except psycopg.errors.LockNotAvailable:
+                    problem = "locked by another query"
+                    if attempt + 1 < TRIM_ATTEMPTS:
+                        time.sleep(TRIM_RETRY_SECONDS)
+                except psycopg.Error as exc:
+                    problem = str(exc)
+                    break
+            if problem:
+                context.log.warning(f"{name}: kept, will retry tomorrow: {problem}")
                 held.append(name)
+            else:
+                dropped.append(name)
     return dropped, held
+
+
+def _trim_slice(
+    postgres: PostgresResource, schema: str, name: str, base: str, agency: str, day: date
+) -> str | None:
+    """Drop one agency-day if its archive matches; otherwise say why not."""
+    with postgres.connection() as conn, conn.cursor() as cur:
+        cur.execute("SET LOCAL lock_timeout = '10s'")
+        cur.execute(f"SELECT COUNT(*) FROM {schema}.{name}")
+        rows = cur.fetchone()[0]
+        cur.execute(
+            "SELECT row_count FROM ops.cold_exports "
+            "WHERE table_name = %s AND agency_id = %s AND day = %s",
+            (base, agency, day),
+        )
+        archived = cur.fetchone()
+        if rows and (archived is None or archived[0] != rows):
+            return (
+                f"{rows:,} rows in Postgres, archive has "
+                f"{f'{archived[0]:,}' if archived else 'no record'}"
+            )
+        cur.execute(f"DROP TABLE {schema}.{name}")
+        conn.commit()
+    return None
 
 
 def _drop_old_partitions(cur, parent: str, cutoff: date) -> list[str]:
@@ -397,7 +467,9 @@ def daily_parquet_export(
     s3: S3Resource,
 ) -> None:
     """TTC's cold-tier archival. See _export_agency_day."""
-    _export_agency_day(context, postgres, s3, "ttc")
+    context.add_output_metadata(
+        _export_agency_day(context, postgres, s3, "ttc", _partition_day(context))
+    )
 
 
 # MiWay archiving starts with the feature; earlier days have no data.
@@ -422,8 +494,42 @@ def miway_parquet_export(
     """
     MiWay's cold-tier archival. Separate from TTC's so that neither can fail the other,
     each has its own run-time budget, and either can be backfilled alone.
+
+    Also archives earlier days still in Postgres that have no ledger record, so one failed
+    night repairs itself before the 3-day cap. The requested day goes first.
     """
-    _export_agency_day(context, postgres, s3, "miway")
+    day = _partition_day(context)
+    context.add_output_metadata(_export_agency_day(context, postgres, s3, "miway", day))
+    if s3.is_configured():
+        for missed in _missed_days(postgres, "miway", day):
+            context.log.warning(f"miway {missed}: no archive on record, exporting it now.")
+            _export_agency_day(context, postgres, s3, "miway", missed)
+
+
+def _partition_day(context: Any) -> date:
+    """The partition key is the 'YYYY-MM-DD' UTC day to archive."""
+    return datetime.strptime(context.partition_key, "%Y-%m-%d").date()
+
+
+def _missed_days(postgres: PostgresResource, agency: str, before: date) -> list[date]:
+    """Days before `before` with this agency's rows still hot and an unrecorded table."""
+    missed: set[date] = set()
+    for offset in range(1, HOT_DAYS_MAX + 1):
+        day = before - timedelta(days=offset)
+        start = datetime.combine(day, datetime.min.time(), tzinfo=UTC)
+        for table, ts_col in EXPORT_FEEDS.items():
+            row = postgres.fetch_one(
+                f"""
+                SELECT EXISTS (SELECT 1 FROM realtime.{table}
+                               WHERE {ts_col} >= %s AND {ts_col} < %s AND agency_id = %s)
+                   AND NOT EXISTS (SELECT 1 FROM ops.cold_exports
+                                   WHERE table_name = %s AND agency_id = %s AND day = %s)
+                """,
+                (start, start + timedelta(days=1), agency, table, agency, day),
+            )
+            if row and row[0]:
+                missed.add(day)
+    return sorted(missed)
 
 
 def _cold_key(agency: str, table: str, day: date) -> str:
@@ -437,20 +543,20 @@ def _cold_key(agency: str, table: str, day: date) -> str:
 
 
 def _export_agency_day(
-    context: Any, postgres: PostgresResource, s3: S3Resource, agency: str
-) -> None:
+    context: Any, postgres: PostgresResource, s3: S3Resource, agency: str, target_day: date
+) -> dict[str, Any]:
     """
-    One Parquet file per table for one agency and one UTC day.
+    One Parquet file per table for one agency and one UTC day. Returns output metadata.
 
-    `context.partition_key` is a 'YYYY-MM-DD' string naming the day to archive. The
-    nightly schedule targets yesterday; backfills target past partitions.
+    The nightly schedule targets yesterday; backfills target past partitions.
 
     Backfill caveat: a partition older than the hot tier finds 0 rows and records status
     'skipped_no_data' rather than failing, and leaves any existing archive alone. You
     cannot recover data retention already dropped.
 
     Memory-safe (named server-side cursor + held-open ParquetWriter) and idempotent
-    (deterministic key; a re-run overwrites that day).
+    (deterministic key; a re-run overwrites that day, unless the recorded archive has more
+    rows than Postgres does now).
 
     After each upload the object is read back (size) and compared with the local file, and
     the result goes in ops.cold_exports. A failed check is a warning, not an error: the
@@ -458,11 +564,9 @@ def _export_agency_day(
     """
     if not s3.is_configured():
         context.log.warning("S3 not configured; skipping export.")
-        context.add_output_metadata({"status": MetadataValue.text("skipped_no_s3")})
-        return
+        return {"status": MetadataValue.text("skipped_no_s3")}
 
-    # The partition key is the target day. Half-open [day_start, day_end).
-    target_day = datetime.strptime(context.partition_key, "%Y-%m-%d").date()
+    # Half-open [day_start, day_end).
     day_start = datetime.combine(target_day, datetime.min.time(), tzinfo=UTC)
     day_end = day_start + timedelta(days=1)
     # A day still being written would be archived short.
@@ -516,6 +620,9 @@ def _export_agency_day(
                 any_rows = True
 
                 key = _cold_key(agency, table, target_day)
+                if not _may_overwrite(context, postgres, table, agency, target_day, total_rows):
+                    per_feed[table] = {"rows": total_rows, "bytes": 0}
+                    continue
                 client.upload_file(local_path, bucket, key)
                 size = os.path.getsize(local_path)
 
@@ -542,17 +649,15 @@ def _export_agency_day(
                 if os.path.exists(local_path):
                     os.remove(local_path)
 
-    context.add_output_metadata(
-        {
-            "status": MetadataValue.text("ok" if any_rows else "skipped_no_data"),
-            "target_day": MetadataValue.text(str(target_day)),
-            "trip_updates_rows": MetadataValue.int(per_feed.get("trip_updates", {}).get("rows", 0)),
-            "vehicle_positions_rows": MetadataValue.int(
-                per_feed.get("vehicle_positions", {}).get("rows", 0)
-            ),
-            "total_bytes": MetadataValue.int(sum(f["bytes"] for f in per_feed.values())),
-        }
-    )
+    return {
+        "status": MetadataValue.text("ok" if any_rows else "skipped_no_data"),
+        "target_day": MetadataValue.text(str(target_day)),
+        "trip_updates_rows": MetadataValue.int(per_feed.get("trip_updates", {}).get("rows", 0)),
+        "vehicle_positions_rows": MetadataValue.int(
+            per_feed.get("vehicle_positions", {}).get("rows", 0)
+        ),
+        "total_bytes": MetadataValue.int(sum(f["bytes"] for f in per_feed.values())),
+    }
 
 
 # Postgres type OID -> Arrow type. These are the types Arrow inferred from the Python
@@ -577,6 +682,40 @@ def _arrow_schema(description) -> pa.Schema:
     second agency populates.
     """
     return pa.schema([(d.name, _ARROW_TYPES.get(d.type_code, pa.string())) for d in description])
+
+
+def _may_overwrite(
+    context: Any, postgres: PostgresResource, table: str, agency: str, day: date, rows: int
+) -> bool:
+    """
+    Guard an existing archive before uploading over it.
+
+    Refuses when the ledger records more rows than Postgres has now (a partial restore, a
+    trimmed day): the archive is the better copy. Otherwise withdraws the ledger row, so it
+    can't vouch for the old upload while a new one is in flight or fails verification.
+    Ledger trouble never stops an export.
+    """
+    try:
+        recorded = postgres.fetch_one(
+            "SELECT row_count FROM ops.cold_exports "
+            "WHERE table_name = %s AND agency_id = %s AND day = %s",
+            (table, agency, day),
+        )
+        if recorded and recorded[0] > rows:
+            context.log.warning(
+                f"{agency}/{table}/{day}: archive has {recorded[0]:,} rows, Postgres only "
+                f"{rows:,}. Keeping the archive."
+            )
+            return False
+        if recorded:
+            postgres.execute(
+                "DELETE FROM ops.cold_exports "
+                "WHERE table_name = %s AND agency_id = %s AND day = %s",
+                (table, agency, day),
+            )
+    except psycopg.Error as exc:
+        context.log.warning(f"ops.cold_exports not readable, exporting anyway: {exc}")
+    return True
 
 
 def _record_verified(
@@ -606,16 +745,20 @@ def _record_verified(
             f"rows {file_rows} vs {rows}); not recorded as archived."
         )
         return
-    postgres.execute(
-        """
-        INSERT INTO ops.cold_exports (table_name, agency_id, day, s3_key, row_count, byte_size)
-        VALUES (%s, %s, %s, %s, %s, %s)
-        ON CONFLICT (table_name, agency_id, day) DO UPDATE
-            SET s3_key = EXCLUDED.s3_key, row_count = EXCLUDED.row_count,
-                byte_size = EXCLUDED.byte_size, verified_at = NOW()
-        """,
-        (table, agency, day, key, rows, size),
-    )
+    try:
+        postgres.execute(
+            """
+            INSERT INTO ops.cold_exports (table_name, agency_id, day, s3_key, row_count, byte_size)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (table_name, agency_id, day) DO UPDATE
+                SET s3_key = EXCLUDED.s3_key, row_count = EXCLUDED.row_count,
+                    byte_size = EXCLUDED.byte_size, verified_at = NOW()
+            """,
+            (table, agency, day, key, rows, size),
+        )
+    except psycopg.Error as exc:
+        # No record is the safe state: the day is simply not trimmed early.
+        context.log.warning(f"{key}: uploaded, but not recorded in ops.cold_exports: {exc}")
 
 
 def _write_batch(writer, local_path: str, schema: pa.Schema, batch: list[tuple]):

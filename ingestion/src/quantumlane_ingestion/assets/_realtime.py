@@ -1,7 +1,7 @@
 """
 Shared GTFS-RT ingestion steps, used by every agency's realtime assets.
 
-Each agency module (ttc.py, go.py) declares its own Dagster assets — names, groups,
+Each agency module (ttc.py, miway.py) declares its own Dagster assets — names, groups,
 descriptions, cadence — and delegates the body to the run_* functions here, so the
 fetch → parse → insert → signature → failure-record sequence and its SQL exist
 exactly once. Adding an agency must not mean copying this file.
@@ -41,18 +41,35 @@ def _is_frozen(context: Any, feed: Any, feed_key: str, max_age_s: int | None) ->
     True when the upstream keeps serving an old snapshot (header timestamp too old).
 
     A frozen feed answers 200 with valid protobuf, so polls "succeed" while the data is
-    dead. Callers that pass max_feed_age_s skip such a poll without recording a field
+    dead. A missing or far-future timestamp counts too: it can't prove the data is live.
+    Callers that pass max_feed_age_s skip such a poll without recording a field
     signature, which is what downstream liveness checks read. Not an exception: failing
     and retrying every minute would not thaw the feed.
     """
-    if max_age_s is None or not feed.header.HasField("timestamp"):
+    if max_age_s is None:
         return False
     age = int(datetime.now(UTC).timestamp()) - feed.header.timestamp
-    if age <= max_age_s:
+    if abs(age) <= max_age_s:
         return False
-    context.log.warning(f"{feed_key}: upstream feed is frozen ({age}s old); poll ignored.")
+    context.log.warning(
+        f"{feed_key}: upstream feed is not live (timestamp {age}s old); poll ignored."
+    )
     context.add_output_metadata({"skipped": "frozen_feed", "feed_age_s": age})
     return True
+
+
+def _storable(
+    context: Any, rows: list[dict[str, Any]], key_columns: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    """
+    Drop rows missing a primary-key value. They can't be stored, and one of them would
+    fail the insert and lose the whole poll.
+    """
+    good = [r for r in rows if all(r[c] is not None for c in key_columns)]
+    if len(good) < len(rows):
+        context.log.warning(f"Skipped {len(rows) - len(good)} rows without {key_columns}.")
+        context.add_output_metadata({"rows_skipped": len(rows) - len(good)})
+    return good
 
 
 def record_failure(
@@ -120,7 +137,11 @@ def run_vehicle_positions(
         if _is_frozen(context, feed, feed_key, max_feed_age_s):
             return
         received_at = datetime.now(UTC)
-        rows = vehicle_position_rows(feed, agency_id=agency_id, received_at=received_at)
+        rows = _storable(
+            context,
+            vehicle_position_rows(feed, agency_id=agency_id, received_at=received_at),
+            ("vehicle_id",),
+        )
 
         if not rows:
             context.log.warning("Feed parsed successfully but contained zero vehicle positions.")
@@ -192,9 +213,9 @@ def run_trip_updates(
     secret_params: dict[str, str] | None = None,
     fetch_options: dict[str, Any] | None = None,
     max_feed_age_s: int | None = None,
-    parse_options: dict[str, Any] | None = None,
+    extended: bool = False,
 ) -> None:
-    """parse_options: passed to trip_update_rows, for behaviour TTC does not opt into."""
+    """extended: see trip_update_rows."""
     feed_key = f"{agency_id}.trip_updates"
     payload: bytes | None = None
     try:
@@ -203,8 +224,10 @@ def run_trip_updates(
         if _is_frozen(context, feed, feed_key, max_feed_age_s):
             return
         received_at = datetime.now(UTC)
-        rows = trip_update_rows(
-            feed, agency_id=agency_id, received_at=received_at, **(parse_options or {})
+        rows = _storable(
+            context,
+            trip_update_rows(feed, agency_id=agency_id, received_at=received_at, extended=extended),
+            ("trip_id", "stop_sequence"),
         )
 
         if not rows:
@@ -237,13 +260,13 @@ def _bulk_insert_trip_updates(conn: psycopg.Connection, rows: list[dict[str, Any
             received_at, feed_timestamp, agency_id, trip_id, route_id, direction_id,
             start_date, schedule_relationship, stop_sequence, stop_id,
             arrival_time, arrival_delay_s, departure_time, departure_delay_s,
-            stop_schedule_relationship, raw_payload_hash
+            stop_schedule_relationship, vehicle_id, raw_payload_hash
         ) VALUES (
             %(received_at)s, %(feed_timestamp)s, %(agency_id)s, %(trip_id)s,
             %(route_id)s, %(direction_id)s, %(start_date)s, %(schedule_relationship)s,
             %(stop_sequence)s, %(stop_id)s, %(arrival_time)s, %(arrival_delay_s)s,
             %(departure_time)s, %(departure_delay_s)s,
-            %(stop_schedule_relationship)s, %(raw_payload_hash)s
+            %(stop_schedule_relationship)s, %(vehicle_id)s, %(raw_payload_hash)s
         )
         ON CONFLICT DO NOTHING
     """

@@ -12,13 +12,14 @@ Differences from TTC worth knowing:
       keeps QL_MIWAY_HOT_DAYS completed days. An unarchived day is kept for the normal 3.
     - One asset for all three feeds. Each Dagster step is its own ~200 MB process, and
       this one shares TTC's every-minute run.
-    - One quick attempt per feed and no asset retry. The next minute is the retry; a
-      slow MiWay server must not hold a run slot and starve TTC.
+    - One attempt per feed with a hard deadline, and no asset retry. The next minute is
+      the retry; a slow MiWay server must not hold a run slot and starve TTC.
     - Its server labels the feeds application/protocol-buffer and answers 406 to our
       default Accept: application/x-protobuf, so these requests accept anything (HTML
       error pages are still rejected).
     - The feed gives predicted and scheduled times but no delay field, so the delay columns
-      are derived at ingest.
+      are derived at ingest. Trips with no bus assigned are listed too, with predictions
+      copied from the schedule: their vehicle_id and delays are NULL.
     - route_id equals the public route number ('10'), which overlaps TTC's numbering.
       Always filter by agency_id / feed_id.
 
@@ -98,7 +99,7 @@ def miway_realtime(
         "trip_updates",
         run_trip_updates,
         settings.miway_trip_updates_url,
-        parse_options={"keep_stopless_cancellations": True, "derive_delay": True},
+        extended=True,
     )
     attempt("service_alerts", run_service_alerts, settings.miway_service_alerts_url)
     attempt("vehicle_positions", run_vehicle_positions, settings.miway_vehicle_positions_url)
