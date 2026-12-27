@@ -17,6 +17,7 @@ from dagster import (
     load_assets_from_modules,
 )
 
+from quantumlane_ingestion.assets import dagster_history as history_assets
 from quantumlane_ingestion.assets import miway as miway_assets
 from quantumlane_ingestion.assets import ops as ops_assets
 from quantumlane_ingestion.assets import ttc as ttc_assets
@@ -49,6 +50,7 @@ all_assets = [
     *load_assets_from_modules([ttc_assets]),
     *load_assets_from_modules([miway_assets]),
     *load_assets_from_modules([ops_assets]),
+    *load_assets_from_modules([history_assets]),
 ]
 
 # Jobs grouped by cadence. Each job materializes a specific selection of assets.
@@ -82,6 +84,11 @@ freshness_1m_job = define_asset_job(
 partition_maintenance_daily_job = define_asset_job(
     name="partition_maintenance_daily_job",
     selection=AssetSelection.assets("daily_partition_maintenance"),
+)
+
+dagster_history_daily_job = define_asset_job(
+    name="dagster_history_daily_job",
+    selection=AssetSelection.assets("dagster_history_cleanup"),
 )
 
 parquet_export_daily_job = define_asset_job(
@@ -134,6 +141,14 @@ schedules = [
         execution_timezone="America/Toronto",
         default_status=DefaultScheduleStatus.RUNNING,
     ),
+    # 05:15 Toronto: after the static loads, well clear of the exports.
+    ScheduleDefinition(
+        name="dagster_history_daily",
+        job=dagster_history_daily_job,
+        cron_schedule="15 5 * * *",
+        execution_timezone="America/Toronto",
+        default_status=DefaultScheduleStatus.RUNNING,
+    ),
     build_schedule_from_partitioned_job(
         parquet_export_daily_job,
         hour_of_day=3,
@@ -178,6 +193,7 @@ defs = Definitions(
         ttc_alerts_5m_job,
         freshness_1m_job,
         partition_maintenance_daily_job,
+        dagster_history_daily_job,
         parquet_export_daily_job,
         static_gtfs_daily_job,
         miway_static_gtfs_daily_job,

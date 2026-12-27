@@ -422,6 +422,40 @@ def test_trim_requires_a_matching_archive(rows: int, archived: int | None, drops
     assert pg.dropped == dropped  # and never the 5th, which is inside retention
 
 
+def test_each_agency_gets_its_own_clamped_retention(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: dict[str, int] = {}
+
+    def trim(_context: Any, _pg: Any, agency: str, cutoff: date) -> tuple[list[str], list[str]]:
+        calls[agency] = (date.today() - cutoff).days
+        return [], []
+
+    class Pg:
+        @contextmanager
+        def connection(self) -> Any:
+            yield self
+
+        cursor = connection
+
+        def commit(self) -> None: ...
+
+        def execute(self, *_: Any) -> None: ...
+
+        def fetchone(self) -> tuple[None]:
+            return (None,)
+
+    monkeypatch.setattr(ops, "_trim_archived", trim)
+    monkeypatch.setattr(ops, "_drop_old_partitions", lambda *_: [])
+    context = SimpleNamespace(add_output_metadata=lambda *_: None)
+    body = ops.daily_partition_maintenance.op.compute_fn.decorated_fn  # type: ignore[union-attr]
+    for settings, expected in (
+        (Settings(), {"ttc": 2, "miway": 1}),
+        (Settings(ttc_hot_days=9, miway_hot_days=-4), {"ttc": 3, "miway": 0}),
+    ):
+        monkeypatch.setattr(ops, "get_settings", lambda s=settings: s)
+        body(context, Pg())
+        assert calls == expected
+
+
 @pytest.mark.parametrize("remote", [None, 1])
 def test_unverified_upload_is_not_recorded(tmp_path: Any, remote: int | None) -> None:
     path = str(tmp_path / "x.parquet")

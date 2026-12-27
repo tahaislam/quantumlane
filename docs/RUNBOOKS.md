@@ -16,6 +16,7 @@ Contents:
 - [deploy](#deploy)
 - [provisioning-pre-flight](#provisioning-pre-flight)
 - [miway-enable](#miway-enable)
+- [dagster-history](#dagster-history)
 
 ---
 
@@ -272,6 +273,11 @@ migrations and shared code apply to TTC either way.
 df -h /
 ```
 
+**Deploy with MiWay off first, and turn it on about 5 days later.** The same release shortens
+TTC to 2 days, but days created before the migration can't be split by agency, so that space
+only comes back once they are gone. Check that `df` has dropped, and run
+[dagster-history](#dagster-history) first if that database is large.
+
 Allow about **17 GB** free. A weekday is ~3-5 GB, and trimming runs around 02:00 Toronto
 time, so just before it there are two completed days plus the start of a third (~12 GB). In
 the first week it is more, because the day you migrate on can't be split by agency and stays
@@ -341,3 +347,84 @@ Run `df -h /` again. Then set up Home Assistant: `ops/homeassistant/README.md`.
 
 Set `QL_MIWAY_ENABLED=false` and run `make up`. This also stops the export schedule, so
 archive the last day by hand first if you want it. Hot rows age out within 3 days.
+
+---
+
+## dagster-history
+
+Dagster's own database grows by roughly 100 MB a day. `dagster_history_cleanup` deletes the
+every-minute jobs' runs after 30 days, each night at 05:15 Toronto time, for at most 10
+minutes. That keeps the size steady, but Postgres reuses the freed space instead of returning
+it to the disk, and a large backlog takes the nightly job a week or more.
+
+Use this once to clear a backlog and get the disk space back.
+
+**It stops TTC ingestion while it runs,** probably several minutes for a multi-GB database, so
+pick a quiet hour and record the gap in `DATA_GAPS.md`. Stay clear of 03:00-04:30 UTC, when the
+exports run. `VACUUM FULL` needs free disk for a copy of what remains: a few GB.
+
+### 1. Is it worth it?
+
+```bash
+$COMPOSE exec dagster-postgres psql -U dagster -d dagster -c \
+  "SELECT pg_size_pretty(pg_database_size('dagster')), (SELECT count(*) FROM runs) AS runs"
+df -h /
+```
+
+About 95,000 runs is normal for 30 days. Well above that, continue.
+
+### 2. Stop Dagster
+
+```bash
+$COMPOSE stop dagster-daemon dagster-webserver
+sleep 60                              # let running jobs finish
+$COMPOSE stop dagster-code
+```
+
+### 3. Delete and compact
+
+```bash
+$COMPOSE exec dagster-postgres psql -U dagster -d dagster -v ON_ERROR_STOP=1
+```
+
+Paste this. If `will_delete` looks wrong, stop there: nothing has been deleted yet.
+
+```sql
+CREATE TEMP TABLE old_runs AS
+SELECT run_id FROM runs
+WHERE pipeline_name IN ('ttc_realtime_30s_job', 'freshness_1m_job', 'ttc_alerts_5m_job')
+  AND status IN ('SUCCESS', 'FAILURE', 'CANCELED')
+  AND create_timestamp < now() AT TIME ZONE 'UTC' - interval '30 days';
+CREATE INDEX ON old_runs (run_id);
+ANALYZE old_runs;
+SELECT count(*) AS will_delete, (SELECT count(*) FROM runs) AS of_total FROM old_runs;
+```
+
+Then, in the same session:
+
+```sql
+BEGIN;
+DELETE FROM asset_event_tags t USING event_logs e, old_runs o
+ WHERE t.event_id = e.id AND e.run_id = o.run_id;
+DELETE FROM event_logs e USING old_runs o WHERE e.run_id = o.run_id;
+DELETE FROM run_tags t USING old_runs o WHERE t.run_id = o.run_id;
+DELETE FROM runs r USING old_runs o WHERE r.run_id = o.run_id;
+COMMIT;
+
+VACUUM (FULL, ANALYZE) event_logs;
+VACUUM (FULL, ANALYZE) runs;
+VACUUM (FULL, ANALYZE) run_tags;
+VACUUM (FULL, ANALYZE) asset_event_tags;
+```
+
+It deletes the same runs as the nightly job: finished, older than 30 days, every-minute jobs
+only. Daily jobs keep their history, so the UI still knows which export days were done.
+
+### 4. Start again and check
+
+```bash
+make up
+df -h /
+```
+
+Confirm in the UI (:3000) that `ttc_realtime_every_minute` is running new jobs.

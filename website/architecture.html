@@ -111,7 +111,7 @@
     <ul>
       <li>TTC GTFS-RT ingestion: vehicle positions and trip updates every minute, service alerts every 5 minutes.</li>
       <li>TTC static GTFS daily full-replace (04:00 Toronto), with the large <code>stop_times</code> file streamed via <code>COPY</code>.</li>
-      <li>PostgreSQL 16 + PostGIS hot tier; daily-partitioned real-time tables with a 3-day retention window and daily partition maintenance.</li>
+      <li>PostgreSQL 16 + PostGIS hot tier; daily-partitioned real-time tables. Each day leaves the hot tier after two full days, once its S3 archive is verified.</li>
       <li>Daily Parquet export to S3 cold storage, partitioned by UTC day with Hive-style keys.</li>
       <li>FastAPI public read-only API with rate limiting, including a nearest-stops endpoint (PostGIS KNN, distances in metres).</li>
       <li>Public MCP server over the API — three tools, remote streamable HTTP, per-IP rate limiting, route-catalog caching — with a <a href="/connect.html">connect guide</a> and demo video.</li>

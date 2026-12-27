@@ -1,5 +1,5 @@
 """Dagster assets organized by source feed."""
 
-from quantumlane_ingestion.assets import miway, ops, ttc
+from quantumlane_ingestion.assets import dagster_history, miway, ops, ttc
 
-__all__ = ["miway", "ops", "ttc"]
+__all__ = ["dagster_history", "miway", "ops", "ttc"]
