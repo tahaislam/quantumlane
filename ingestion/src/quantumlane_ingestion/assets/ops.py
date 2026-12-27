@@ -186,8 +186,8 @@ def _classify(feed_key: str, lag_s: int | None) -> str:
     group_name="ops",
     compute_kind="python",
     description=(
-        "Creates the next 7 days of partitions, drops days older than 3, and drops shorter-"
-        "retention agencies' days once their S3 archive is verified."
+        "Creates the next 7 days of partitions, drops days older than 3, and drops each "
+        "agency's days earlier once their S3 archive is verified."
     ),
 )
 def daily_partition_maintenance(
@@ -202,8 +202,8 @@ def daily_partition_maintenance(
       1. Whole days older than 3 are dropped, all agencies together, archived or not.
          (Detached if attached, then dropped; orphans from the old detach-without-drop
          behaviour are swept up by name pattern.) This is the hard cap on disk use.
-      2. An agency with shorter retention (MiWay) has its own slice of a day dropped
-         earlier, but only when ops.cold_exports proves that slice is in S3.
+      2. Each agency's own slice of a day is dropped earlier (QL_TTC_HOT_DAYS,
+         QL_MIWAY_HOT_DAYS), but only when ops.cold_exports proves that slice is in S3.
     """
     today = date.today()
     created = []
@@ -228,8 +228,14 @@ def daily_partition_maintenance(
         conn.commit()
 
     # After the commit above: a problem here must never undo or block the hard cap.
-    hot_days = min(max(get_settings().miway_hot_days, 0), HOT_DAYS_MAX)
-    trimmed, held = _trim_archived(context, postgres, "miway", today - timedelta(days=hot_days))
+    settings = get_settings()
+    trimmed: list[str] = []
+    held: list[str] = []
+    for agency, days in (("ttc", settings.ttc_hot_days), ("miway", settings.miway_hot_days)):
+        hot_days = min(max(days, 0), HOT_DAYS_MAX)
+        done, kept = _trim_archived(context, postgres, agency, today - timedelta(days=hot_days))
+        trimmed += done
+        held += kept
     context.add_output_metadata(
         {
             "agency_days_trimmed": MetadataValue.text(", ".join(trimmed) or "none"),

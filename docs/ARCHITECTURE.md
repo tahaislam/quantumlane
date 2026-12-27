@@ -115,7 +115,8 @@ See [ADR-001](adr/001-dagster-over-airflow.md) for the orchestrator choice.
 | `ttc_static_gtfs` | TTC static GTFS zip (CKAN) | Daily 04:00 Toronto | `static_gtfs.*` (full replace) |
 | `freshness_check` | Database query | Every minute | `ops.freshness_snapshot`, `ops.feed_watermark` |
 | `daily_parquet_export` | Database query | Nightly (partitioned by UTC day) | S3 `feed/dt=YYYY-MM-DD/part-0.parquet` |
-| `daily_partition_maintenance` | — | Daily 02:00 Toronto | Create next 7 days, drop >3 days, trim archived short-retention agency days |
+| `daily_partition_maintenance` | — | Daily 02:00 Toronto | Create next 7 days, drop >3 days, drop each agency's archived days earlier |
+| `dagster_history_cleanup` | Dagster instance API | Daily 05:15 Toronto | Delete runs of the every-minute jobs older than 30 days |
 | `miway_realtime` | MiWay GTFS-RT (3 feeds) | Every minute, off by default | `realtime.*` with `agency_id = 'miway'` |
 | `miway_static_gtfs` | MiWay static GTFS zip | Daily 04:30 Toronto | `static_gtfs.*`, `miway` partitions |
 | `miway_parquet_export` | Database query | Nightly 04:00 UTC (partitioned by UTC day) | S3 `miway/feed/dt=YYYY-MM-DD/part-0.parquet` |
@@ -162,10 +163,10 @@ at which point UTC and Toronto dates match and future partitions are
 created for the next 7 UTC days.
 
 **Partitioning strategy:**
-`realtime.vehicle_positions` and `realtime.trip_updates` are range-partitioned by `received_at::date`. Daily partitions. The `daily_partition_maintenance` job creates the next 7 days of partitions each night and **drops** partitions older than 3 days directly. The original design was two-stage (detach → archive → drop after verification), but the archive step was never completed in v0.1 and the drop never ran — detached partitions accumulated invisibly (`pg_inherits`-based monitoring can't see parentless tables) and filled the disk. Partitions are now dropped directly. Each day is further LIST-partitioned by `agency_id` (migration 0009), so an agency with shorter hot retention can have its slice of a day dropped on its own. MiWay's is, one completed day after today by default, and only once `ops.cold_exports` shows a verified S3 archive with the same row count. For TTC the archive-then-drop ordering returns as an upstream Dagster step when the Iceberg cold tier lands (ADR-016, planned).
+`realtime.vehicle_positions` and `realtime.trip_updates` are range-partitioned by `received_at::date`. Daily partitions. The `daily_partition_maintenance` job creates the next 7 days of partitions each night and **drops** partitions older than 3 days directly. The original design was two-stage (detach → archive → drop after verification), but the archive step was never completed in v0.1 and the drop never ran — detached partitions accumulated invisibly (`pg_inherits`-based monitoring can't see parentless tables) and filled the disk. Partitions are now dropped directly. Each day is further LIST-partitioned by `agency_id` (migration 0009), so each agency's slice of a day can be dropped on its own: TTC's after 2 completed days and MiWay's after 1, but only once `ops.cold_exports` shows a verified S3 archive with the same row count. Three days is the hard cap for everything. The Iceberg version of archive-then-drop ordering returns as an upstream Dagster step when the Iceberg cold tier lands (ADR-016, planned).
 
 **Retention:**
-- Hot in Postgres: 3 days (MiWay: 1 completed day once archived, `QL_MIWAY_HOT_DAYS`)
+- Hot in Postgres, besides today: TTC 2 completed days, MiWay 1 (`QL_TTC_HOT_DAYS`, `QL_MIWAY_HOT_DAYS`); up to 3 if a day isn't archived yet
 - Cold in S3 as zstd Parquet: indefinite — years of history at trivial cost (the export runs nightly and is the current cold tier; Iceberg absorbs or complements it in v0.3)
 
 **Indexes:** created in migrations, not ad hoc. Each index carries a SQL comment explaining the query it supports.
@@ -191,7 +192,7 @@ GET       /v1/routes                     — list routes from static GTFS
 GET       /v1/stops/nearby               — nearest stops to a coordinate (PostGIS KNN on the
                                            stops GIST index; distance in metres via geography cast)
 GET       /v1/routes/{route_id}/vehicles — current vehicles on a route
-GET       /v1/stats/daily                — record counts per feed per day, last 3 days
+GET       /v1/stats/daily                — record counts per feed per day, for the days still hot
 GET       /v1/ops/runs                   — recent Dagster run summary
 ```
 

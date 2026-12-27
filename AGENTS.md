@@ -132,11 +132,17 @@ different costume.
   only in `ops.ensure_realtime_day()`; never write `CREATE TABLE … PARTITION OF realtime.*`
   elsewhere. Never DELETE to shorten retention: it frees no disk in a past day. Days created
   before 0009 have no slices and leave through the 3-day cap.
-- **MiWay's hot retention is shorter** (`QL_MIWAY_HOT_DAYS`, default 1 completed day). An
-  agency slice may be dropped before the 3-day cap **only** when `ops.cold_exports` holds a
-  row with exactly its row count; that row is written only after the upload was read back.
-  Don't weaken this check. The 3-day cap still applies to everything, archived or not, but
-  dropping an unarchived agency-day fails the maintenance run so that someone sees it.
+- **Each agency's days leave Postgres before the 3-day cap once archived**
+  (`QL_TTC_HOT_DAYS`, default 2 completed days besides today; `QL_MIWAY_HOT_DAYS`, default 1).
+  An agency slice may be dropped early **only** when `ops.cold_exports` holds a row with
+  exactly its row count; that row is written only after the upload was read back. Don't
+  weaken this check, and don't shorten retention by lowering `HOT_DAYS_MAX`: the gap between
+  the two is the time left to fix a failed export. The 3-day cap still applies to everything,
+  archived or not, but dropping an unarchived agency-day fails the maintenance run so that
+  someone sees it.
+- **Every job that runs more than once an hour must be in `HIGH_FREQUENCY_JOBS`**
+  (`assets/dagster_history.py`), which bounds Dagster's own database. Dagster never deletes
+  runs by itself; that filled the disk in August 2026.
 - **S3 layout:** TTC keeps `<table>/dt=…`; every other agency is under `<agency>/<table>/dt=…`.
   Don't merge them: ids overlap, and existing TTC readers don't filter by agency.
 - **MiWay shares TTC's every-minute run** (`ttc_realtime_30s_job`), as one asset with one

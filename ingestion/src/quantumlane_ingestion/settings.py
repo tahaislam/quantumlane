@@ -59,6 +59,14 @@ class Settings(BaseSettings):
         description="TTC static GTFS zip URL.",
     )
 
+    ttc_hot_days: int = Field(
+        default=2,
+        description=(
+            "Completed UTC days of TTC kept in Postgres besides today, once archived to S3 "
+            "(~10 GB each). An unarchived day stays for the full 3. Clamped to 0-3 where used."
+        ),
+    )
+
     # --- MiWay (Mississauga) ---
     # Open feeds, no key. Listed on https://www.mississauga.ca/miway-transit/developer-download/
     miway_enabled: bool = Field(

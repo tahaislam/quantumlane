@@ -234,9 +234,10 @@ retention". Anything that writes per run needs its own cap. And a liveness
 monitor that says the API is up tells you nothing about whether data is
 flowing — the alert has to be on freshness (#8, #9).
 
-**Not fixed, deliberately:** the 30-day cut was manual. The durable fix is
-a Dagster-orchestrated retention asset mirroring
-`daily_partition_maintenance` (#12); until it exists this will grow back.
+**Durable fix (#12):** the 30-day cut was manual, so it would grow back.
+`dagster_history_cleanup` now deletes the every-minute jobs' runs after 30 days,
+nightly. It stops the growth; shrinking the files again after a backlog is
+`RUNBOOKS.md#dagster-history`.
 
 **Data gap:** recorded in `docs/DATA_GAPS.md` and #17.
 
